@@ -110,6 +110,20 @@ export function validateAcpCommand(fullCommand: string): { safe: boolean; reason
   return { safe: true }
 }
 
+const AUTH_ERROR_PATTERN =
+  /\b(unauthenticated|not\s+logged\s+in|not\s+signed\s+in|auth(?:entication)?\s+(?:required|failed|expired|needed)|login\s+required|sign\s*in\s+required|invalid\s+credentials?|missing\s+(?:credentials?|token|oauth)|401|403)\b/i
+
+export function isAuthErrorText(text: string): boolean {
+  if (!text) return false
+  return AUTH_ERROR_PATTERN.test(text) || /oauth|run\s+`?(?:agy|gemini)\b.*login/i.test(text)
+}
+
+export function extractAuthUrl(text: string): string | undefined {
+  if (!text) return undefined
+  const match = text.match(/https:\/\/[^\s"'<>]+/i)
+  return match ? match[0].replace(/[),.;]+$/, '') : undefined
+}
+
 function execFileText(cmd: string, args: string[], timeoutMs = 4000): Promise<string | null> {
   return new Promise((resolve) => {
     try {
@@ -173,30 +187,50 @@ export async function detectAcpBinary(command = 'agy'): Promise<AcpBinaryDetecti
         : lines[0]
   }
 
-  // 3. Probe standard install locations for `agy` if not yet in PATH
-  if (!resolvedPath && cleanCmd === 'agy') {
+  // 3. Probe standard install locations for `agy` or `gemini` if not yet in PATH
+  if (!resolvedPath && (cleanCmd === 'agy' || cleanCmd === 'gemini')) {
     const home = process.env.USERPROFILE || process.env.HOME || ''
     const localAppData = process.env.LOCALAPPDATA || ''
     const appData = process.env.APPDATA || ''
+    const programFiles = process.env.ProgramFiles || 'C:\\Program Files'
     const candidates =
-      process.platform === 'win32'
-        ? [
-            path.join(home, '.antigravity', 'bin', 'agy.exe'),
-            path.join(home, '.antigravity', 'bin', 'agy.cmd'),
-            path.join(home, '.local', 'bin', 'agy.exe'),
-            path.join(home, '.local', 'bin', 'agy.cmd'),
-            path.join(localAppData, 'Antigravity', 'bin', 'agy.exe'),
-            path.join(localAppData, 'Programs', 'Antigravity', 'bin', 'agy.exe'),
-            path.join(localAppData, 'Programs', 'Antigravity', 'bin', 'agy.cmd'),
-            path.join(localAppData, 'Google', 'Antigravity', 'bin', 'agy.cmd'),
-            path.join(appData, 'npm', 'agy.cmd'),
-          ]
-        : [
-            path.join(home, '.local', 'bin', 'agy'),
-            path.join(home, '.antigravity', 'bin', 'agy'),
-            '/usr/local/bin/agy',
-            '/opt/homebrew/bin/agy',
-          ]
+      cleanCmd === 'agy'
+        ? process.platform === 'win32'
+          ? [
+              path.join(home, '.antigravity', 'bin', 'agy.exe'),
+              path.join(home, '.antigravity', 'bin', 'agy.cmd'),
+              path.join(home, '.local', 'bin', 'agy.exe'),
+              path.join(home, '.local', 'bin', 'agy.cmd'),
+              path.join(home, 'bin', 'agy.exe'),
+              path.join(home, 'bin', 'agy.cmd'),
+              path.join(localAppData, 'Antigravity', 'bin', 'agy.exe'),
+              path.join(localAppData, 'Antigravity', 'bin', 'agy.cmd'),
+              path.join(localAppData, 'Programs', 'Antigravity', 'bin', 'agy.exe'),
+              path.join(localAppData, 'Programs', 'Antigravity', 'bin', 'agy.cmd'),
+              path.join(localAppData, 'Programs', 'Antigravity', 'resources', 'app', 'bin', 'agy.cmd'),
+              path.join(localAppData, 'Google', 'Antigravity', 'bin', 'agy.cmd'),
+              path.join(programFiles, 'Antigravity', 'bin', 'agy.exe'),
+              path.join(programFiles, 'Google', 'Antigravity', 'bin', 'agy.exe'),
+              path.join(appData, 'npm', 'agy.cmd'),
+            ]
+          : [
+              path.join(home, '.local', 'bin', 'agy'),
+              path.join(home, '.antigravity', 'bin', 'agy'),
+              path.join(home, 'bin', 'agy'),
+              '/usr/local/bin/agy',
+              '/opt/homebrew/bin/agy',
+              '/Applications/Antigravity.app/Contents/Resources/app/bin/agy',
+            ]
+        : process.platform === 'win32'
+          ? [
+              path.join(appData, 'npm', 'gemini.cmd'),
+              path.join(home, '.local', 'bin', 'gemini.cmd'),
+            ]
+          : [
+              path.join(home, '.local', 'bin', 'gemini'),
+              '/usr/local/bin/gemini',
+              '/opt/homebrew/bin/gemini',
+            ]
 
     for (const candidate of candidates) {
       if (candidate && fs.existsSync(candidate)) {
@@ -317,10 +351,11 @@ export class AntigravityAcpClient {
   }
 
   /**
-   * Installs the official Google Antigravity CLI (`agy`) out-of-the-box using Google's
-   * official cross-platform installer script, streaming live progress back to the UI.
+   * Installs the official Google Antigravity CLI (`agy`) or Gemini CLI (`gemini`)
+   * out-of-the-box, streaming live progress back to the UI.
    */
-  public async installCli(): Promise<AcpInstallResult> {
+  public async installCli(command = 'agy'): Promise<AcpInstallResult> {
+    const cleanCmd = (command || 'agy').trim()
     const installLogs: string[] = []
     const pushLog = (line: string) => {
       const clean = line.trim()
@@ -330,13 +365,27 @@ export class AntigravityAcpClient {
       this.emit({ type: 'install_log', line: clean })
     }
 
-    pushLog('Starting official Google Antigravity CLI (`agy`) installer...')
+    if (cleanCmd !== 'agy' && cleanCmd !== 'gemini') {
+      const msg = `Automatic installation is only supported for "agy" and "gemini". Configure a custom path for "${cleanCmd}".`
+      pushLog(msg)
+      return { success: false, error: msg, logs: installLogs }
+    }
 
     const isWin = process.platform === 'win32'
-    const cmd = isWin ? 'powershell.exe' : 'bash'
-    const args = isWin
-      ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'irm https://antigravity.google/cli/install.ps1 | iex']
-      : ['-c', 'curl -fsSL https://antigravity.google/cli/install.sh | bash']
+    let cmd: string
+    let args: string[]
+
+    if (cleanCmd === 'gemini') {
+      pushLog('Starting Google Gemini CLI (`@google/gemini-cli`) installation via npm...')
+      cmd = isWin ? 'cmd.exe' : 'npm'
+      args = isWin ? ['/c', 'npm', 'install', '-g', '@google/gemini-cli'] : ['install', '-g', '@google/gemini-cli']
+    } else {
+      pushLog('Starting official Google Antigravity CLI (`agy`) installer...')
+      cmd = isWin ? 'powershell.exe' : 'bash'
+      args = isWin
+        ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'irm https://antigravity.google/cli/install.ps1 | iex']
+        : ['-c', 'curl -fsSL https://antigravity.google/cli/install.sh | bash']
+    }
 
     return await new Promise<AcpInstallResult>((resolve) => {
       try {
@@ -360,16 +409,18 @@ export class AntigravityAcpClient {
 
         proc.on('exit', async (code) => {
           if (code === 0) {
-            pushLog('Installer finished successfully. Scanning for `agy` binary...')
-            const binary = await this.detectCli('agy')
+            pushLog(`Installer finished successfully. Scanning for "${cleanCmd}" binary...`)
+            const binary = await this.detectCli(cleanCmd)
             resolve({
               success: binary.installed,
               binary,
-              error: binary.installed ? undefined : 'Installer exited 0, but `agy` was not found on PATH yet.',
+              error: binary.installed
+                ? undefined
+                : `Installer exited 0, but "${cleanCmd}" was not found on PATH yet. Click "Re-scan PATH" or "Locate Executable" to select it manually.`,
               logs: installLogs,
             })
           } else {
-            const msg = `Antigravity CLI installer exited with code ${code}`
+            const msg = `${cleanCmd === 'gemini' ? 'Gemini CLI' : 'Antigravity CLI'} installer exited with code ${code}`
             pushLog(msg)
             resolve({ success: false, error: msg, logs: installLogs })
           }
@@ -383,7 +434,7 @@ export class AntigravityAcpClient {
   }
 
   /**
-   * Launches the official `agy` CLI in a detached external terminal so the user can
+   * Launches the official `agy` (or `gemini`) CLI in a detached external terminal so the user can
    * complete Google's first-run interactive OAuth browser sign-in if needed.
    */
   public async launchCliLogin(command = 'agy'): Promise<boolean> {
@@ -391,17 +442,18 @@ export class AntigravityAcpClient {
     const exe = det.resolvedPath || command
     try {
       if (process.platform === 'win32') {
-        spawn('cmd.exe', ['/c', 'start', '""', 'powershell.exe', '-NoExit', '-Command', `& "${exe}"`], {
+        const psScript = `Write-Host "Starting interactive Google sign-in via ${exe}..." -ForegroundColor Cyan; Write-Host "Complete authentication in your browser, then return to IndoctrinatedEdit and click 'Verify & Connect'." -ForegroundColor Gray; & "${exe}"`
+        spawn('cmd.exe', ['/c', 'start', '""', 'powershell.exe', '-NoExit', '-Command', psScript], {
           detached: true,
           stdio: 'ignore',
         }).unref()
       } else if (process.platform === 'darwin') {
-        spawn('osascript', ['-e', `tell application "Terminal" to do script "${exe}"`], {
+        spawn('osascript', ['-e', `tell application "Terminal" to do script "echo 'Complete sign-in, then return to IndoctrinatedEdit and click Verify & Connect.'; '${exe.replace(/'/g, "'\\''")}'"`], {
           detached: true,
           stdio: 'ignore',
         }).unref()
       } else {
-        spawn('x-terminal-emulator', ['-e', exe], {
+        spawn('x-terminal-emulator', ['-e', 'bash', '-c', `echo "Complete sign-in, then return to IndoctrinatedEdit and click Verify & Connect."; "${exe}"; exec bash`], {
           detached: true,
           stdio: 'ignore',
         }).unref()
@@ -414,6 +466,8 @@ export class AntigravityAcpClient {
     }
   }
 
+  private lastConnectOptions: AcpConnectOptions = {}
+
   /**
    * Spawns the official `agy acp` (or custom ACP binary), performs the ACP v1
    * `initialize` handshake, and starts a workspace session via `session/new`.
@@ -422,6 +476,7 @@ export class AntigravityAcpClient {
     const command = (options.command || 'agy').trim()
     const args = options.args && options.args.length > 0 ? options.args : ['acp']
     const cwd = options.cwd && fs.existsSync(options.cwd) ? options.cwd : process.cwd()
+    this.lastConnectOptions = { command, args, cwd, env: options.env, mcpServers: options.mcpServers }
     this.currentCwd = cwd
     this.currentMcpServers = Array.isArray(options.mcpServers) ? options.mcpServers : []
 
@@ -433,13 +488,25 @@ export class AntigravityAcpClient {
       this.setStatus({
         state: 'error',
         binary,
+        processAlive: false,
+        authUrl: undefined,
         lastError: binary.error || `Executable "${command}" not found.`,
       })
       return this.getStatus()
     }
 
-    this.setStatus({ state: 'connecting', binary, cwd, lastError: undefined })
+    this.setStatus({
+      state: 'connecting',
+      binary,
+      cwd,
+      processAlive: false,
+      authUrl: undefined,
+      lastError: undefined,
+    })
     this.appendLog(`Spawning ACP server: ${binary.resolvedPath} ${args.join(' ')} (cwd: ${cwd})`)
+
+    const handshakeLogs: string[] = []
+    let recordingHandshake = true
 
     try {
       const useShell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary.resolvedPath)
@@ -457,14 +524,19 @@ export class AntigravityAcpClient {
         const text = buf.toString('utf8').trim()
         if (text) {
           for (const line of text.split(/\r?\n/)) {
-            if (line.trim()) this.appendLog(`[stderr] ${line}`)
+            const clean = line.trim()
+            if (clean) {
+              if (recordingHandshake) handshakeLogs.push(clean)
+              this.appendLog(`[stderr] ${clean}`)
+            }
           }
         }
       })
 
       child.on('error', (err: Error) => {
+        if (recordingHandshake) handshakeLogs.push(err.message)
         this.appendLog(`[process error] ${err.message}`)
-        this.setStatus({ state: 'error', lastError: err.message, pid: undefined })
+        this.setStatus({ state: 'error', lastError: err.message, pid: undefined, processAlive: false })
         this.rejectAllPending(err)
       })
 
@@ -474,22 +546,42 @@ export class AntigravityAcpClient {
         this.rl?.close()
         this.rl = null
         this.rejectAllPending(new Error(`ACP process exited unexpectedly (code ${code ?? signal})`))
-        if (this.status.state !== 'disconnected') {
+        if (this.status.state !== 'disconnected' && this.status.state !== 'authenticating') {
+          const combinedExitText = handshakeLogs.join('\n')
+          if (isAuthErrorText(combinedExitText)) {
+            this.setStatus({
+              state: 'authenticating',
+              pid: undefined,
+              processAlive: false,
+              sessionId: null,
+              authUrl: extractAuthUrl(combinedExitText),
+              lastError: handshakeLogs[handshakeLogs.length - 1] || 'Authentication required. Please sign in.',
+            })
+            return
+          }
           this.setStatus({
             state: code === 0 ? 'disconnected' : 'error',
             pid: undefined,
+            processAlive: false,
             sessionId: null,
             lastError: code && code !== 0 ? `ACP server exited with code ${code}` : undefined,
           })
+        } else if (this.status.state === 'authenticating') {
+          this.setStatus({ pid: undefined, processAlive: false })
         }
       })
 
       if (child.stdout) {
         this.rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity })
-        this.rl.on('line', (line) => this.handleIncomingLine(line))
+        this.rl.on('line', (line) => {
+          if (recordingHandshake && !line.trim().startsWith('{')) {
+            handshakeLogs.push(line.trim())
+          }
+          this.handleIncomingLine(line)
+        })
       }
 
-      this.setStatus({ pid: child.pid })
+      this.setStatus({ pid: child.pid, processAlive: true })
 
       // 1. ACP v1 `initialize` handshake
       const initResult = await this.sendRpc('initialize', {
@@ -500,9 +592,9 @@ export class AntigravityAcpClient {
           version: (() => {
             try {
               // eslint-disable-next-line @typescript-eslint/no-var-requires
-              return require('electron')?.app?.getVersion?.() || '6.2.0'
+              return require('electron')?.app?.getVersion?.() || '6.3.0'
             } catch {
-              return '6.2.0'
+              return '6.3.0'
             }
           })(),
         },
@@ -531,13 +623,18 @@ export class AntigravityAcpClient {
       // 2. Create initial workspace session via `session/new`
       try {
         await this.createSession(cwd)
+        recordingHandshake = false
       } catch (sessionErr: any) {
+        recordingHandshake = false
         const msg = sessionErr?.message || String(sessionErr)
-        // If agent requires authentication before session/new, surface auth state cleanly
-        if (/auth|login|unauthenticated|sign in|401/i.test(msg) && authMethods.length > 0) {
+        const combined = [msg, ...handshakeLogs].join('\n')
+        // Surface guided authentication state whenever agent requires sign-in, even if authMethods is empty
+        if (isAuthErrorText(combined)) {
           this.appendLog(`Authentication required by ACP agent: ${msg}`)
           this.setStatus({
             state: 'authenticating',
+            processAlive: Boolean(this.proc),
+            authUrl: extractAuthUrl(combined),
             lastError: msg,
           })
           return this.getStatus()
@@ -547,10 +644,23 @@ export class AntigravityAcpClient {
 
       return this.getStatus()
     } catch (err: any) {
+      recordingHandshake = false
       const message = err?.message || String(err)
+      const combined = [message, ...handshakeLogs].join('\n')
+      if (isAuthErrorText(combined)) {
+        const detail = handshakeLogs.find((l) => isAuthErrorText(l)) || message
+        this.appendLog(`Authentication required before ACP session start: ${detail}`)
+        this.setStatus({
+          state: 'authenticating',
+          processAlive: Boolean(this.proc),
+          authUrl: extractAuthUrl(combined),
+          lastError: detail,
+        })
+        return this.getStatus()
+      }
       this.appendLog(`Connection failed: ${message}`)
       await this.disconnect()
-      this.setStatus({ state: 'error', lastError: message })
+      this.setStatus({ state: 'error', processAlive: false, lastError: message })
       return this.getStatus()
     }
   }
@@ -561,9 +671,16 @@ export class AntigravityAcpClient {
    */
   public async authenticate(methodId: string): Promise<AcpStatusInfo> {
     if (!this.proc) {
-      throw new Error('ACP server is not connected.')
+      // Re-spawn & initialize if process exited earlier during unauthenticated check
+      await this.connect(this.lastConnectOptions)
+      if (!this.proc) {
+        throw new Error(this.status.lastError || 'ACP server could not be started for authentication.')
+      }
+      if (this.status.state === 'ready' && this.status.sessionId) {
+        return this.getStatus()
+      }
     }
-    this.setStatus({ state: 'authenticating', lastError: undefined })
+    this.setStatus({ state: 'authenticating', processAlive: Boolean(this.proc), lastError: undefined })
     this.appendLog(`Requesting ACP authenticate (method: ${methodId})...`)
     await this.sendRpc('authenticate', { methodId }, 180_000)
     this.appendLog('ACP authentication succeeded.')
@@ -1143,8 +1260,29 @@ export function setupAntigravityAcpIPC(
     return await antigravityAcpClient.detectCli(command)
   })
 
-  ipcMain.handle('antigravity:installCli', async () => {
-    return await antigravityAcpClient.installCli()
+  ipcMain.handle('antigravity:installCli', async (_, command?: string) => {
+    return await antigravityAcpClient.installCli(command)
+  })
+
+  ipcMain.handle('antigravity:selectExecutable', async () => {
+    const { dialog } = await import('electron')
+    const win = getMainWindow()
+    const options: Electron.OpenDialogOptions = {
+      title: 'Locate ACP CLI Executable (e.g. agy or gemini)',
+      properties: ['openFile'],
+      filters:
+        process.platform === 'win32'
+          ? [
+              { name: 'Executables', extensions: ['exe', 'cmd', 'bat'] },
+              { name: 'All Files', extensions: ['*'] },
+            ]
+          : [{ name: 'All Files', extensions: ['*'] }],
+    }
+    const result = win
+      ? await dialog.showOpenDialog(win, options)
+      : await dialog.showOpenDialog(options)
+    if (result.canceled || result.filePaths.length === 0) return null
+    return result.filePaths[0]
   })
 
   ipcMain.handle('antigravity:launchCliLogin', async (_, command?: string) => {

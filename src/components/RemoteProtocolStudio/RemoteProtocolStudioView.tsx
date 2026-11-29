@@ -18,18 +18,24 @@ import {
   Star,
   Lock,
   X,
+  FolderOpen,
+  FolderPlus,
+  ArrowLeftRight,
+  Shield,
 } from 'lucide-react'
 import {
   remoteProtocolService,
   SshSessionBookmark,
   RemoteFileItem,
 } from '../../services/remoteProtocolService'
+import { InfraPtyTerminal } from '../Common/InfraPtyTerminal'
 import './RemoteProtocolStudioView.css'
 
 export type RemoteStudioTab = 'ssh' | 'sftp' | 'smtp' | 'telnet'
 
 export const RemoteProtocolStudioView: React.FC<{ isDocked?: boolean; onClose?: () => void }> = ({
   isDocked = true,
+  onClose,
 }) => {
   const [activeSubTab, setActiveSubTab] = useState<RemoteStudioTab>('ssh')
 
@@ -40,13 +46,28 @@ export const RemoteProtocolStudioView: React.FC<{ isDocked?: boolean; onClose?: 
   const [sshAuthType, setSshAuthType] = useState<'password' | 'key'>('key')
   const [sshKeyPath, setSshKeyPath] = useState('')
   const [sshPassword, setSshPassword] = useState('')
+  const [sshMode, setSshMode] = useState<'pty' | 'exec'>('pty')
+  const [sshPtySessionKey, setSshPtySessionKey] = useState<number>(0)
   const [isSshConnected, setIsSshConnected] = useState(false)
   const [sshTerminalBuffer, setSshTerminalBuffer] = useState<string[]>([
-    'IndoctrinatedEdit Remote Protocol Studio [Real OpenSSH / SFTP / FTP / SMTP / TCP-TLS]',
-    'Configure host & key, then click Quick Connect to run real OpenSSH commands.',
+    'IndoctrinatedEdit Remote Protocol Studio [Real OpenSSH PTY / SFTP / FTP / SMTP / TCP-TLS]',
+    'Use PTY Shell for full interactive SSH (vim, htop, cd, password prompts) or Exec Runner for scripted commands.',
   ])
   const [sshInput, setSshInput] = useState('')
   const [sshLatency, setSshLatency] = useState<number>(0)
+
+  // --- SSH Tunnels, ~/.ssh/config & known_hosts Drawer ---
+  const [showTunnelTools, setShowTunnelTools] = useState(false)
+  const [sshConfigHosts, setSshConfigHosts] = useState<
+    Array<{ alias: string; hostName: string; port: number; user: string; identityFile?: string }>
+  >([])
+  const [knownHosts, setKnownHosts] = useState<Array<{ host: string; keyType: string; preview: string }>>([])
+  const [tunnelType, setTunnelType] = useState<'L' | 'R' | 'D'>('L')
+  const [tunnelLocalPort, setTunnelLocalPort] = useState<number>(8080)
+  const [tunnelRemoteHost, setTunnelRemoteHost] = useState<string>('127.0.0.1')
+  const [tunnelRemotePort, setTunnelRemotePort] = useState<number>(80)
+  const [activeTunnels, setActiveTunnels] = useState<Array<any>>([])
+  const [tunnelError, setTunnelError] = useState<string | null>(null)
 
   const [savedBookmarks, setSavedBookmarks] = useState<SshSessionBookmark[]>(() => remoteProtocolService.getBookmarks())
 
@@ -59,6 +80,8 @@ export const RemoteProtocolStudioView: React.FC<{ isDocked?: boolean; onClose?: 
   const [editingFileContent, setEditingFileContent] = useState<string>('')
   const [isEditModalOpen, setIsEditModalOpen] = useState<boolean>(false)
   const [transferStatus, setTransferStatus] = useState<string | null>(null)
+  const [showNewFolderBar, setShowNewFolderBar] = useState<boolean>(false)
+  const [newFolderName, setNewFolderName] = useState<string>('new-folder')
 
   // --- SMTP State ---
   const [smtpHost, setSmtpHost] = useState('smtp.mailgun.org')
@@ -85,11 +108,14 @@ export const RemoteProtocolStudioView: React.FC<{ isDocked?: boolean; onClose?: 
   const [tcpPort, setTcpPort] = useState(6379)
   const [tcpUseTls, setTcpUseTls] = useState(false)
   const [isTcpConnected, setIsTcpConnected] = useState(false)
+  const [tcpTlsInfo, setTcpTlsInfo] = useState<Record<string, any> | null>(null)
   const [tcpPayload, setTcpPayload] = useState('PING\\r\\n')
   const [tcpLogs, setTcpLogs] = useState<string[]>([
     '[TCP Lab] Ready to open a real Node.js TCP/TLS socket.',
   ])
   const tcpSessionIdRef = useRef<string>('remote_tcp_1')
+  const tcpScrollRef = useRef<HTMLDivElement>(null)
+  const smtpScrollRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     const infra = typeof window !== 'undefined' ? (window as any).electronAPI?.infra : undefined
@@ -106,8 +132,12 @@ export const RemoteProtocolStudioView: React.FC<{ isDocked?: boolean; onClose?: 
         setIsTcpConnected(false)
       }
     })
+    const unsubTunnel = infra.onTunnelEvent?.(() => {
+      void remoteProtocolService.listTunnels().then(setActiveTunnels)
+    })
     return () => {
       unsub()
+      unsubTunnel?.()
       void infra.tcpDisconnect?.(tcpSessionIdRef.current)
     }
   }, [])
@@ -120,7 +150,64 @@ export const RemoteProtocolStudioView: React.FC<{ isDocked?: boolean; onClose?: 
     }
   }, [sshTerminalBuffer])
 
-  // --- SSH Actions (Real OpenSSH via Electron IPC) ---
+  useEffect(() => {
+    if (tcpScrollRef.current) {
+      tcpScrollRef.current.scrollTop = tcpScrollRef.current.scrollHeight
+    }
+  }, [tcpLogs])
+
+  useEffect(() => {
+    if (smtpScrollRef.current) {
+      smtpScrollRef.current.scrollTop = smtpScrollRef.current.scrollHeight
+    }
+  }, [smtpHandshakeLogs])
+
+  const loadSshEnvironmentMeta = async () => {
+    const [cfg, kh, tuns] = await Promise.all([
+      remoteProtocolService.readSshConfig(),
+      remoteProtocolService.readKnownHosts(),
+      remoteProtocolService.listTunnels(),
+    ])
+    if (cfg.ok) setSshConfigHosts(cfg.entries)
+    if (kh.ok) setKnownHosts(kh.entries)
+    setActiveTunnels(tuns)
+  }
+
+  const handlePickSshKey = async () => {
+    const picked = await window.electronAPI?.openFileDialog?.()
+    if (picked?.path) {
+      setSshAuthType('key')
+      setSshKeyPath(picked.path)
+    }
+  }
+
+  const handleStartTunnel = async () => {
+    setTunnelError(null)
+    const id = `tun_${Date.now()}`
+    const res = await remoteProtocolService.startTunnel({
+      id,
+      type: tunnelType,
+      localPort: Number(tunnelLocalPort) || 8080,
+      remoteHost: tunnelRemoteHost.trim() || '127.0.0.1',
+      remotePort: Number(tunnelRemotePort) || 80,
+      sshHost,
+      sshPort,
+      username: sshUser,
+      keyPath: sshKeyPath || undefined,
+    })
+    if (!res.ok) {
+      setTunnelError(res.error || 'Failed to open SSH tunnel')
+    } else {
+      setActiveTunnels(await remoteProtocolService.listTunnels())
+    }
+  }
+
+  const handleStopTunnel = async (id: string) => {
+    await remoteProtocolService.stopTunnel(id)
+    setActiveTunnels(await remoteProtocolService.listTunnels())
+  }
+
+  // --- SSH Actions (Real OpenSSH PTY + Exec via Electron IPC) ---
   const handleConnectSsh = async () => {
     if (isSshConnected) {
       setIsSshConnected(false)
@@ -128,6 +215,12 @@ export const RemoteProtocolStudioView: React.FC<{ isDocked?: boolean; onClose?: 
         ...prev,
         `[SSH] Disconnected from ${sshUser}@${sshHost}:${sshPort}.`,
       ])
+      return
+    }
+
+    if (sshMode === 'pty') {
+      setSshPtySessionKey((k) => k + 1)
+      setIsSshConnected(true)
       return
     }
 
@@ -263,14 +356,14 @@ export const RemoteProtocolStudioView: React.FC<{ isDocked?: boolean; onClose?: 
         parts.pop()
         nextPath = '/' + parts.join('/')
       } else {
-        nextPath = currentRemotePath.endsWith('/') ? currentRemotePath + file.name : currentRemotePath + '/' + file.name
+        nextPath = remoteProtocolService.joinRemotePath(currentRemotePath, file.name)
       }
       setCurrentRemotePath(nextPath)
       await handleRefreshSftp(nextPath)
       return
     }
 
-    const remoteFile = currentRemotePath.endsWith('/') ? currentRemotePath + file.name : currentRemotePath + '/' + file.name
+    const remoteFile = remoteProtocolService.joinRemotePath(currentRemotePath, file.name)
     setTransferStatus(`[${fileProtocol.toUpperCase()}] Reading ${remoteFile}...`)
     const res =
       fileProtocol === 'ftp'
@@ -300,9 +393,7 @@ export const RemoteProtocolStudioView: React.FC<{ isDocked?: boolean; onClose?: 
 
   const handleSaveRemoteFile = async () => {
     if (!selectedRemoteFile) return
-    const remoteFile = currentRemotePath.endsWith('/')
-      ? currentRemotePath + selectedRemoteFile.name
-      : currentRemotePath + '/' + selectedRemoteFile.name
+    const remoteFile = remoteProtocolService.joinRemotePath(currentRemotePath, selectedRemoteFile.name)
     const res =
       fileProtocol === 'ftp'
         ? await remoteProtocolService.ftpWrite({
@@ -330,35 +421,46 @@ export const RemoteProtocolStudioView: React.FC<{ isDocked?: boolean; onClose?: 
     }
   }
 
+  const getFtpConn = () => ({
+    host: sshHost,
+    port: ftpPort,
+    username: sshUser || 'anonymous',
+    password: sshPassword,
+  })
+
+  const getSftpConn = () => ({
+    host: sshHost,
+    port: sshPort,
+    username: sshUser,
+    keyPath: sshKeyPath || undefined,
+  })
+
   const handleDownloadRemoteFile = async (file: RemoteFileItem) => {
-    const remoteFile = currentRemotePath.endsWith('/') ? currentRemotePath + file.name : currentRemotePath + '/' + file.name
-    setTransferStatus(`[${fileProtocol.toUpperCase()}] Downloading ${file.name}...`)
-    const readRes =
-      fileProtocol === 'ftp'
-        ? await remoteProtocolService.ftpRead({
-            host: sshHost,
-            port: ftpPort,
-            username: sshUser || 'anonymous',
-            password: sshPassword,
-            remoteFile,
-          })
-        : await remoteProtocolService.sftpRead({
-            host: sshHost,
-            port: sshPort,
-            username: sshUser,
-            keyPath: sshKeyPath || undefined,
-            remoteFile,
-          })
-    if (!readRes.ok) {
-      setTransferStatus(`Download failed: ${readRes.error}`)
-      return
-    }
-    const content = readRes.content || ''
-    if (window.electronAPI?.saveFileAs) {
-      const saved = await window.electronAPI.saveFileAs(file.name, content)
-      setTransferStatus(saved ? `Downloaded ${file.name} to ${saved.path}` : 'Download canceled.')
-    } else {
-      const blob = new Blob([content], { type: 'application/octet-stream' })
+    const remoteFile = remoteProtocolService.joinRemotePath(currentRemotePath, file.name)
+    setTransferStatus(`[${fileProtocol.toUpperCase()}] Preparing binary-safe download for ${file.name}...`)
+    try {
+      if (window.electronAPI?.saveFileAs) {
+        const dest = await window.electronAPI.saveFileAs(file.name, '')
+        if (!dest?.path) {
+          setTransferStatus('Download canceled.')
+          return
+        }
+        const res =
+          fileProtocol === 'ftp'
+            ? await remoteProtocolService.ftpDownloadBinary({ ...getFtpConn(), remoteFile, localPath: dest.path })
+            : await remoteProtocolService.sftpDownload({ ...getSftpConn(), localPath: dest.path, remotePath: remoteFile })
+        setTransferStatus(res.ok ? `Downloaded ${file.name} to ${dest.path}` : `Download failed: ${res.error}`)
+        return
+      }
+      const readRes =
+        fileProtocol === 'ftp'
+          ? await remoteProtocolService.ftpRead({ ...getFtpConn(), remoteFile })
+          : await remoteProtocolService.sftpRead({ ...getSftpConn(), remoteFile })
+      if (!readRes.ok) {
+        setTransferStatus(`Download failed: ${readRes.error}`)
+        return
+      }
+      const blob = new Blob([readRes.content || ''], { type: 'application/octet-stream' })
       const url = URL.createObjectURL(blob)
       const a = document.createElement('a')
       a.href = url
@@ -366,33 +468,47 @@ export const RemoteProtocolStudioView: React.FC<{ isDocked?: boolean; onClose?: 
       a.click()
       URL.revokeObjectURL(url)
       setTransferStatus(`Downloaded ${file.name}`)
+    } catch (err: any) {
+      setTransferStatus(`Download failed: ${err?.message || String(err)}`)
+    }
+  }
+
+  const handleMkdirRemote = async () => {
+    if (fileProtocol !== 'sftp') return
+    const folderName = newFolderName.trim()
+    if (!folderName) return
+    const remoteDir = remoteProtocolService.joinRemotePath(currentRemotePath, folderName)
+    try {
+      const res = await remoteProtocolService.sftpMkdir({ ...getSftpConn(), remoteDir })
+      if (res.ok) {
+        setTransferStatus(`Created directory ${remoteDir}`)
+        setShowNewFolderBar(false)
+        setNewFolderName('new-folder')
+        await handleRefreshSftp(currentRemotePath)
+      } else {
+        setTransferStatus(`mkdir failed: ${res.error}`)
+      }
+    } catch (err: any) {
+      setTransferStatus(`mkdir failed: ${err?.message || String(err)}`)
     }
   }
 
   const handleDeleteRemoteFile = async (file: RemoteFileItem) => {
-    const remoteFile = currentRemotePath.endsWith('/') ? currentRemotePath + file.name : currentRemotePath + '/' + file.name
+    const remoteFile = remoteProtocolService.joinRemotePath(currentRemotePath, file.name)
     setTransferStatus(`[${fileProtocol.toUpperCase()}] Deleting ${file.name}...`)
-    const res =
-      fileProtocol === 'ftp'
-        ? await remoteProtocolService.ftpDelete({
-            host: sshHost,
-            port: ftpPort,
-            username: sshUser || 'anonymous',
-            password: sshPassword,
-            remoteFile,
-          })
-        : await remoteProtocolService.sftpDelete({
-            host: sshHost,
-            port: sshPort,
-            username: sshUser,
-            keyPath: sshKeyPath || undefined,
-            remoteFile,
-          })
-    if (res.ok) {
-      setTransferStatus(`Deleted ${remoteFile}`)
-      await handleRefreshSftp(currentRemotePath)
-    } else {
-      setTransferStatus(`Delete failed: ${res.error}`)
+    try {
+      const res =
+        fileProtocol === 'ftp'
+          ? await remoteProtocolService.ftpDelete({ ...getFtpConn(), remoteFile })
+          : await remoteProtocolService.sftpDelete({ ...getSftpConn(), remoteFile })
+      if (res.ok) {
+        setTransferStatus(`Deleted ${remoteFile}`)
+        await handleRefreshSftp(currentRemotePath)
+      } else {
+        setTransferStatus(`Delete failed: ${res.error}`)
+      }
+    } catch (err: any) {
+      setTransferStatus(`Delete failed: ${err?.message || String(err)}`)
     }
   }
 
@@ -402,15 +518,14 @@ export const RemoteProtocolStudioView: React.FC<{ isDocked?: boolean; onClose?: 
     setTransferStatus(`[${fileProtocol.toUpperCase()}] Uploading ${picked.name} to ${currentRemotePath}...`)
     let res: { ok: boolean; error?: string }
     if (fileProtocol === 'ftp') {
-      const content = (await window.electronAPI?.readFile?.(picked.path)) ?? ''
-      const remoteFile = currentRemotePath.endsWith('/') ? currentRemotePath + picked.name : currentRemotePath + '/' + picked.name
-      res = await remoteProtocolService.ftpWrite({
+      const remoteFile = remoteProtocolService.joinRemotePath(currentRemotePath, picked.name)
+      res = await remoteProtocolService.ftpUploadBinary({
         host: sshHost,
         port: ftpPort,
         username: sshUser || 'anonymous',
         password: sshPassword,
+        localPath: picked.path,
         remoteFile,
-        content,
       })
     } else {
       res = await remoteProtocolService.sftpUpload({
@@ -428,6 +543,26 @@ export const RemoteProtocolStudioView: React.FC<{ isDocked?: boolean; onClose?: 
     } else {
       setTransferStatus(`Upload failed: ${res.error}`)
     }
+  }
+
+  const handleExportEml = () => {
+    const eml = [
+      `From: ${smtpFrom}`,
+      `To: ${smtpTo}`,
+      `Subject: ${smtpSubject}`,
+      `Date: ${new Date().toUTCString()}`,
+      `MIME-Version: 1.0`,
+      `Content-Type: text/html; charset=UTF-8`,
+      ``,
+      smtpBody,
+    ].join('\r\n')
+    const blob = new Blob([eml], { type: 'message/rfc822' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `${smtpSubject.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'message'}.eml`
+    a.click()
+    URL.revokeObjectURL(url)
   }
 
   // --- SMTP Actions (Real Electron ESMTP/STARTTLS client with clean error reporting) ---
@@ -490,6 +625,7 @@ export const RemoteProtocolStudioView: React.FC<{ isDocked?: boolean; onClose?: 
     if (isTcpConnected) {
       await infra?.tcpDisconnect?.(tcpSessionIdRef.current)
       setIsTcpConnected(false)
+      setTcpTlsInfo(null)
       setTcpLogs((prev) => [...prev, `[TCP] Disconnected from ${tcpHost}:${tcpPort}.`])
       return
     }
@@ -499,6 +635,7 @@ export const RemoteProtocolStudioView: React.FC<{ isDocked?: boolean; onClose?: 
       return
     }
 
+    setTcpTlsInfo(null)
     setTcpLogs((prev) => [...prev, `[TCP] Opening ${tcpUseTls ? 'TLS' : 'TCP'} socket to ${tcpHost}:${tcpPort}...`])
     const res = await infra.tcpConnect({
       id: tcpSessionIdRef.current,
@@ -508,6 +645,7 @@ export const RemoteProtocolStudioView: React.FC<{ isDocked?: boolean; onClose?: 
     })
     if (res.ok) {
       setIsTcpConnected(true)
+      if (res.tlsInfo) setTcpTlsInfo(res.tlsInfo)
       setTcpLogs((prev) => [...prev, `[TCP] Connected to ${tcpHost}:${tcpPort} (${tcpUseTls ? 'TLS' : 'Plain TCP'}).`])
     } else {
       setIsTcpConnected(false)
@@ -574,6 +712,16 @@ export const RemoteProtocolStudioView: React.FC<{ isDocked?: boolean; onClose?: 
             </button>
           </div>
         </div>
+        {onClose && (
+          <button
+            type="button"
+            className="sftp-tool-btn"
+            onClick={onClose}
+            title="Close Remote Protocol Studio"
+          >
+            <X size={13} />
+          </button>
+        )}
       </div>
 
       {/* Main Studio Work Area */}
@@ -621,25 +769,35 @@ export const RemoteProtocolStudioView: React.FC<{ isDocked?: boolean; onClose?: 
                     style={{ background: 'rgba(15,23,42,0.7)', color: '#E2E8F0', border: '1px solid rgba(255,255,255,0.12)', borderRadius: 6, padding: '4px 6px', fontSize: 11 }}
                   >
                     <option value="key">SSH Key</option>
-                    <option value="password">Password</option>
+                    <option value="password">Password (PTY / FTP)</option>
                   </select>
                 </div>
 
                 <div className="qc-field auth-field">
                   <label>{sshAuthType === 'key' ? 'Key Path' : 'Password'}</label>
                   {sshAuthType === 'key' ? (
-                    <input
-                      type="text"
-                      value={sshKeyPath}
-                      onChange={(e) => setSshKeyPath(e.target.value)}
-                      placeholder="~/.ssh/id_ed25519 (optional)"
-                    />
+                    <div style={{ display: 'flex', gap: 4 }}>
+                      <input
+                        type="text"
+                        value={sshKeyPath}
+                        onChange={(e) => setSshKeyPath(e.target.value)}
+                        placeholder="~/.ssh/id_ed25519 (optional)"
+                      />
+                      <button
+                        type="button"
+                        className="sftp-tool-btn"
+                        onClick={() => void handlePickSshKey()}
+                        title="Browse SSH Private Key File"
+                      >
+                        <FolderOpen size={11} />
+                      </button>
+                    </div>
                   ) : (
                     <input
                       type="password"
                       value={sshPassword}
                       onChange={(e) => setSshPassword(e.target.value)}
-                      placeholder="Password (used for FTP / auth)"
+                      placeholder="FTP password / PTY prompt"
                     />
                   )}
                 </div>
@@ -650,6 +808,18 @@ export const RemoteProtocolStudioView: React.FC<{ isDocked?: boolean; onClose?: 
                   title="Save Host Bookmark"
                 >
                   + Bookmark
+                </button>
+
+                <button
+                  className={`sftp-tool-btn ${showTunnelTools ? 'active' : ''}`}
+                  onClick={() => {
+                    const next = !showTunnelTools
+                    setShowTunnelTools(next)
+                    if (next) void loadSshEnvironmentMeta()
+                  }}
+                  title="SSH Port Tunnels, ~/.ssh/config & known_hosts"
+                >
+                  <ArrowLeftRight size={11} /> Tunnels &amp; Config
                 </button>
 
                 <button
@@ -667,6 +837,125 @@ export const RemoteProtocolStudioView: React.FC<{ isDocked?: boolean; onClose?: 
                   )}
                 </button>
               </div>
+
+              {showTunnelTools && (
+                <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px solid rgba(255,255,255,0.08)', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {/* Port Tunnel Builder */}
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                    <span className="strip-title">Port Tunnel:</span>
+                    <select
+                      value={tunnelType}
+                      onChange={(e) => setTunnelType(e.target.value as 'L' | 'R' | 'D')}
+                      style={{ background: '#141A2A', color: '#E2E8F0', border: '1px solid rgba(255,255,255,0.12)', borderRadius: 4, padding: '2px 6px', fontSize: 11 }}
+                    >
+                      <option value="L">Local (-L)</option>
+                      <option value="R">Remote (-R)</option>
+                      <option value="D">SOCKS5 (-D)</option>
+                    </select>
+                    <input
+                      type="number"
+                      value={tunnelLocalPort}
+                      onChange={(e) => setTunnelLocalPort(Number(e.target.value))}
+                      style={{ width: 64, fontSize: 11 }}
+                      className="path-input"
+                      title="Local bind port"
+                    />
+                    {tunnelType !== 'D' && (
+                      <>
+                        <span style={{ fontSize: 11, color: '#94A3B8' }}>→</span>
+                        <input
+                          type="text"
+                          value={tunnelRemoteHost}
+                          onChange={(e) => setTunnelRemoteHost(e.target.value)}
+                          style={{ width: 100, fontSize: 11 }}
+                          className="path-input"
+                          placeholder="127.0.0.1"
+                        />
+                        <input
+                          type="number"
+                          value={tunnelRemotePort}
+                          onChange={(e) => setTunnelRemotePort(Number(e.target.value))}
+                          style={{ width: 60, fontSize: 11 }}
+                          className="path-input"
+                        />
+                      </>
+                    )}
+                    <button type="button" className="sftp-tool-btn" onClick={() => void handleStartTunnel()}>
+                      <Play size={10} /> Start Tunnel
+                    </button>
+                  </div>
+                  {tunnelError && <div style={{ fontSize: 10.5, color: '#FF6961' }}>{tunnelError}</div>}
+                  {activeTunnels.length > 0 && (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                      {activeTunnels.map((t) => (
+                        <div key={t.id} className="bm-pill" style={{ cursor: 'default' }}>
+                          <span>
+                            -{t.type} {t.localPort}
+                            {t.type !== 'D' ? ` → ${t.remoteHost}:${t.remotePort}` : ' SOCKS5'} ({t.sshHost})
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleStopTunnel(t.id)}
+                            style={{ background: 'transparent', border: 'none', color: '#FF6961', cursor: 'pointer', padding: 0, marginLeft: 4 }}
+                            title="Stop Tunnel"
+                          >
+                            <X size={10} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* ~/.ssh/config Hosts & known_hosts */}
+                  {sshConfigHosts.length > 0 && (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+                      <span className="strip-title">~/.ssh/config:</span>
+                      {sshConfigHosts.map((h) => (
+                        <button
+                          key={h.alias}
+                          type="button"
+                          className="bm-pill glass-interactive"
+                          onClick={() => {
+                            setSshHost(h.hostName)
+                            setSshPort(h.port)
+                            setSshUser(h.user)
+                            if (h.identityFile) {
+                              setSshAuthType('key')
+                              setSshKeyPath(h.identityFile)
+                            }
+                          }}
+                          title={`${h.user}@${h.hostName}:${h.port}`}
+                        >
+                          <span>{h.alias}</span>
+                          <span className="bm-tag cloud">{h.user}@{h.port}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {knownHosts.length > 0 && (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+                      <span className="strip-title">known_hosts ({knownHosts.length}):</span>
+                      {knownHosts.slice(0, 6).map((kh, idx) => (
+                        <div key={idx} className="bm-pill" title={`${kh.keyType} ${kh.preview}`}>
+                          <span>{kh.host}</span>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await remoteProtocolService.removeKnownHost(kh.host)
+                              await loadSshEnvironmentMeta()
+                            }}
+                            style={{ background: 'transparent', border: 'none', color: '#94A3B8', cursor: 'pointer', padding: 0, marginLeft: 4 }}
+                            title={`Remove ${kh.host} from known_hosts`}
+                          >
+                            <X size={10} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Saved Sessions Quick Selector */}
               <div className="saved-bookmarks-strip">
@@ -699,56 +988,106 @@ export const RemoteProtocolStudioView: React.FC<{ isDocked?: boolean; onClose?: 
               </div>
             </div>
 
-            {/* Interactive Terminal Screen */}
+            {/* Interactive PTY Terminal OR One-Shot Exec Console */}
             <div className="ssh-terminal-container glass-panel">
               <div className="ssh-terminal-header">
                 <div className="ssh-status-indicators">
                   <span className={`status-dot ${isSshConnected ? 'online' : 'offline'}`} />
                   <span className="status-label">
                     {isSshConnected
-                      ? `Connected: ${sshUser}@${sshHost}:${sshPort} (TLS/SSH2)`
+                      ? `Connected: ${sshUser}@${sshHost}:${sshPort} (${sshMode === 'pty' ? 'Interactive PTY' : 'Exec Mode'})`
                       : 'Terminal Offline'}
                   </span>
-                  {isSshConnected && (
+                  {isSshConnected && sshMode === 'exec' && (
                     <span className="latency-badge">⚡ {sshLatency}ms Latency</span>
                   )}
                 </div>
 
-                <button
-                  className="term-clear-btn"
-                  onClick={() => setSshTerminalBuffer([])}
-                  title="Clear Console"
-                >
-                  <Trash2 size={11} /> Clear
-                </button>
-              </div>
-
-              <div className="ssh-terminal-viewport" ref={sshScrollRef}>
-                {sshTerminalBuffer.map((line, idx) => (
-                  <div key={idx} className="term-line">
-                    {line.replace(/\x1b\[[0-9;]*m/g, '')}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <div className="ssh-mode-pills">
+                    <button
+                      type="button"
+                      className={`ssh-mode-pill ${sshMode === 'pty' ? 'active' : ''}`}
+                      onClick={() => setSshMode('pty')}
+                      title="Full interactive ConPTY/xterm SSH shell"
+                    >
+                      PTY Shell
+                    </button>
+                    <button
+                      type="button"
+                      className={`ssh-mode-pill ${sshMode === 'exec' ? 'active' : ''}`}
+                      onClick={() => setSshMode('exec')}
+                      title="Scripted single-command SSH exec runner"
+                    >
+                      Exec Runner
+                    </button>
                   </div>
-                ))}
+                  {sshMode === 'exec' && (
+                    <button
+                      className="term-clear-btn"
+                      onClick={() => setSshTerminalBuffer([])}
+                      title="Clear Console"
+                    >
+                      <Trash2 size={11} /> Clear
+                    </button>
+                  )}
+                </div>
               </div>
 
-              <form className="ssh-input-bar" onSubmit={handleSendSshCommand}>
-                <span className="prompt-sym">❯</span>
-                <input
-                  type="text"
-                  value={sshInput}
-                  onChange={(e) => setSshInput(e.target.value)}
-                  placeholder={
-                    isSshConnected
-                      ? "Execute command on remote server (e.g. ls, uname -a, df -h, ping 8.8.8.8)..."
-                      : "Connect to start running remote commands..."
-                  }
-                  autoComplete="off"
-                  spellCheck={false}
-                />
-                <button type="submit" className="exec-btn glass-interactive">
-                  <Send size={12} />
-                </button>
-              </form>
+              {sshMode === 'pty' ? (
+                isSshConnected ? (
+                  <div style={{ flex: 1, minHeight: 240, display: 'flex' }}>
+                    <InfraPtyTerminal
+                      sessionId={`ssh_pty_${sshPtySessionKey}`}
+                      tool="ssh"
+                      active={activeSubTab === 'ssh' && isSshConnected && sshMode === 'pty'}
+                      args={[
+                        '-tt',
+                        '-p',
+                        String(sshPort || 22),
+                        '-o',
+                        'StrictHostKeyChecking=accept-new',
+                        ...(sshAuthType === 'key' && sshKeyPath.trim() ? ['-i', sshKeyPath.trim()] : []),
+                        `${sshUser}@${sshHost}`,
+                      ]}
+                      onExit={() => setIsSshConnected(false)}
+                    />
+                  </div>
+                ) : (
+                  <div className="ssh-terminal-viewport" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'rgba(235,235,245,0.55)', fontSize: 12 }}>
+                    Click <strong style={{ margin: '0 4px', color: '#5AC8FA' }}>Quick Connect</strong> above to launch a live interactive PTY SSH shell to {sshUser}@{sshHost}:{sshPort}.
+                  </div>
+                )
+              ) : (
+                <>
+                  <div className="ssh-terminal-viewport" ref={sshScrollRef}>
+                    {sshTerminalBuffer.map((line, idx) => (
+                      <div key={idx} className="term-line">
+                        {line.replace(/\x1b\[[0-9;]*m/g, '')}
+                      </div>
+                    ))}
+                  </div>
+
+                  <form className="ssh-input-bar" onSubmit={handleSendSshCommand}>
+                    <span className="prompt-sym">❯</span>
+                    <input
+                      type="text"
+                      value={sshInput}
+                      onChange={(e) => setSshInput(e.target.value)}
+                      placeholder={
+                        isSshConnected
+                          ? "Execute command on remote server (e.g. ls, uname -a, df -h)..."
+                          : "Connect to start running remote commands..."
+                      }
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                    <button type="submit" className="exec-btn glass-interactive">
+                      <Send size={12} />
+                    </button>
+                  </form>
+                </>
+              )}
             </div>
           </div>
         )}
@@ -804,12 +1143,36 @@ export const RemoteProtocolStudioView: React.FC<{ isDocked?: boolean; onClose?: 
                 </button>
               </div>
 
-              <div className="sftp-actions-group">
+              <div className="sftp-actions-group" style={{ display: 'flex', gap: 6 }}>
+                {fileProtocol === 'sftp' && (
+                  <button
+                    className="sftp-tool-btn"
+                    onClick={() => setShowNewFolderBar((v) => !v)}
+                    title="Create Remote Directory"
+                  >
+                    <FolderPlus size={12} /> New Folder
+                  </button>
+                )}
                 <button className="sftp-tool-btn upload" onClick={() => void handleUploadFile()}>
                   <Upload size={12} /> Upload File...
                 </button>
               </div>
             </div>
+
+            {showNewFolderBar && fileProtocol === 'sftp' && (
+              <div className="sftp-toolbar" style={{ paddingTop: 4, gap: 6 }}>
+                <span className="path-label">Folder Name:</span>
+                <input
+                  type="text"
+                  value={newFolderName}
+                  onChange={(e) => setNewFolderName(e.target.value)}
+                  className="path-input"
+                  placeholder="new-folder"
+                />
+                <button className="sftp-tool-btn" onClick={() => void handleMkdirRemote()}>Create</button>
+                <button className="sftp-tool-btn" onClick={() => setShowNewFolderBar(false)}>Cancel</button>
+              </div>
+            )}
 
             {transferStatus && <div className="transfer-banner">{transferStatus}</div>}
 
@@ -886,7 +1249,7 @@ export const RemoteProtocolStudioView: React.FC<{ isDocked?: boolean; onClose?: 
                     <div className="modal-title">
                       <FileCode size={14} color="#64D2FF" />
                       <span>Remote File Editor: {selectedRemoteFile.name}</span>
-                      <span className="path-tag">{currentRemotePath}/{selectedRemoteFile.name}</span>
+                      <span className="path-tag">{remoteProtocolService.joinRemotePath(currentRemotePath, selectedRemoteFile.name)}</span>
                     </div>
                     <button
                       className="modal-close"
@@ -1030,21 +1393,32 @@ export const RemoteProtocolStudioView: React.FC<{ isDocked?: boolean; onClose?: 
                   </div>
                 </div>
 
-                <button
-                  className="send-mail-btn glass-interactive"
-                  onClick={handleSendTestMail}
-                  disabled={isSendingMail}
-                >
-                  {isSendingMail ? (
-                    <>
-                      <RefreshCw size={13} className="spin-icon" /> Executing SMTP Handshake...
-                    </>
-                  ) : (
-                    <>
-                      <Send size={13} /> Send SMTP Test Email & Inspect Handshake
-                    </>
-                  )}
-                </button>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button
+                    className="send-mail-btn glass-interactive"
+                    style={{ flex: 1 }}
+                    onClick={handleSendTestMail}
+                    disabled={isSendingMail}
+                  >
+                    {isSendingMail ? (
+                      <>
+                        <RefreshCw size={13} className="spin-icon" /> Executing SMTP Handshake...
+                      </>
+                    ) : (
+                      <>
+                        <Send size={13} /> Send SMTP Test Email
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    className="sftp-tool-btn"
+                    onClick={handleExportEml}
+                    title="Export email as RFC 5322 .eml file"
+                  >
+                    <Download size={12} /> .eml
+                  </button>
+                </div>
               </div>
 
               {/* Right Column: Live SMTP Handshake Protocol Trace */}
@@ -1067,7 +1441,7 @@ export const RemoteProtocolStudioView: React.FC<{ isDocked?: boolean; onClose?: 
                   )}
                 </div>
 
-                <div className="trace-console">
+                <div className="trace-console" ref={smtpScrollRef}>
                   {smtpHandshakeLogs.map((log, idx) => (
                     <div key={idx} className={`trace-row ${log.type}`}>
                       <span className="log-time">{log.time}</span>
@@ -1122,8 +1496,17 @@ export const RemoteProtocolStudioView: React.FC<{ isDocked?: boolean; onClose?: 
               </button>
             </div>
 
+            {tcpTlsInfo && (
+              <div className="tls-info-banner">
+                <Shield size={11} style={{ verticalAlign: 'middle', marginRight: 5 }} />
+                <strong>{tcpTlsInfo.protocol || 'TLS'}</strong> | Cipher: {tcpTlsInfo.cipher || 'N/A'} | Subject:{' '}
+                {tcpTlsInfo.subject || 'N/A'} | Issuer: {tcpTlsInfo.issuer || 'N/A'} | Valid To:{' '}
+                {tcpTlsInfo.validTo || 'N/A'}
+              </div>
+            )}
+
             <div className="telnet-console-container glass-panel">
-              <div className="telnet-viewport">
+              <div className="telnet-viewport" ref={tcpScrollRef}>
                 {tcpLogs.map((line, idx) => (
                   <div key={idx} className="tcp-line">
                     {line}

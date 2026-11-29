@@ -91,6 +91,7 @@ interface RightAuxiliaryPaneProps {
   onSelectTab: (tab: RightDockTab) => void
   onClose: () => void
   onOpenLicense?: () => void
+  onOpenAiKeyVault?: () => void
   onCreateNotebook?: (title: string, templateType?: string) => void
   // AI / Preview Panel Props
   activeFilePath?: string
@@ -114,6 +115,7 @@ export const RightAuxiliaryPane: React.FC<RightAuxiliaryPaneProps> = ({
   onSelectTab,
   onClose,
   onOpenLicense,
+  onOpenAiKeyVault,
   onCreateNotebook,
   activeFilePath,
   activeFileName = 'untitled.ts',
@@ -494,6 +496,8 @@ export const RightAuxiliaryPane: React.FC<RightAuxiliaryPaneProps> = ({
               onReplaceSelection={onReplaceSelection}
               onOpenFile={onOpenFile}
               onApplyFileEdit={onApplyFileEdit}
+              onFallbackToAiChat={() => onSelectTab('ai')}
+              onOpenAiKeyVault={onOpenAiKeyVault}
               onClose={onClose}
             />
           ) : (

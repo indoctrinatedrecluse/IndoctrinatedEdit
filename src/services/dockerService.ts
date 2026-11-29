@@ -280,7 +280,7 @@ class DockerService {
       currentReplicas: 4,
       updatedReplicas: 4,
       availableReplicas: 4,
-      image: 'registry.indoctrinated.internal/core-engine:v6.2.0',
+      image: 'registry.indoctrinated.internal/core-engine:v6.3.0',
       age: '4d',
       strategy: 'RollingUpdate',
     },
@@ -292,7 +292,7 @@ class DockerService {
       currentReplicas: 1,
       updatedReplicas: 1,
       availableReplicas: 1,
-      image: 'registry.indoctrinated.internal/core-engine:v6.2.0',
+      image: 'registry.indoctrinated.internal/core-engine:v6.3.0',
       age: '2d',
       strategy: 'Recreate',
     },
@@ -694,15 +694,33 @@ class DockerService {
       }
       if (volRes.ok) {
         const vols: DockerVolume[] = []
+        const sizeMap = new Map<string, { sizeMb: number; links: number }>()
+        try {
+          const dfRes = await window.electronAPI.infra.dockerExec(['system', 'df', '-v', '--format', 'json'], 8000)
+          if (dfRes.ok && dfRes.stdout.trim()) {
+            const dfJson = JSON.parse(dfRes.stdout.trim())
+            if (Array.isArray(dfJson?.Volumes)) {
+              for (const v of dfJson.Volumes) {
+                sizeMap.set(String(v.Name || ''), {
+                  sizeMb: this.parseSizeMb(String(v.Size || '0B')),
+                  links: Number(v.Links) || 0,
+                })
+              }
+            }
+          }
+        } catch {}
+
         for (const line of volRes.stdout.split(/\r?\n/).filter(Boolean)) {
           try {
             const obj = JSON.parse(line)
+            const name = String(obj.Name || '')
+            const dfInfo = sizeMap.get(name)
             vols.push({
-              name: String(obj.Name || ''),
+              name,
               driver: String(obj.Driver || 'local'),
               scope: String(obj.Scope || 'local'),
-              sizeMb: 0,
-              containers: [],
+              sizeMb: dfInfo?.sizeMb ?? 0,
+              containers: dfInfo && dfInfo.links > 0 ? [`${dfInfo.links} attached`] : [],
             })
           } catch {}
         }
@@ -763,14 +781,94 @@ class DockerService {
     return { ok: true, removed: this.pruneDanglingImages() }
   }
 
-  public async runComposeAsync(action: 'up' | 'down', cwd?: string): Promise<{ ok: boolean; output: string }> {
+  public async inspectContainerAsync(id: string): Promise<{ ok: boolean; details?: { env: string[]; mounts: string[]; ports: string[]; health: string; network: string; restartPolicy: string }; error?: string }> {
+    if (typeof window === 'undefined' || !window.electronAPI?.infra?.dockerExec) {
+      return { ok: false, error: 'Docker inspect requires the Electron desktop app.' }
+    }
+    if (!this.dockerLive) {
+      const c = this.containers.find((x) => x.id === id)
+      return c
+        ? {
+            ok: true,
+            details: {
+              env: ['NODE_ENV=production'],
+              mounts: [`/data -> ${c.name}-vol`],
+              ports: c.ports,
+              health: c.status === 'running' ? 'healthy (sandbox)' : 'stopped',
+              network: 'bridge',
+              restartPolicy: 'unless-stopped',
+            },
+          }
+        : { ok: false, error: 'Container not found' }
+    }
+    const res = await window.electronAPI.infra.dockerExec(['inspect', id], 10000)
+    if (!res.ok || !res.stdout.trim()) return { ok: false, error: res.stderr || 'docker inspect failed' }
+    try {
+      const arr = JSON.parse(res.stdout)
+      const c = Array.isArray(arr) ? arr[0] : arr
+      const env: string[] = Array.isArray(c?.Config?.Env) ? c.Config.Env : []
+      const mounts: string[] = Array.isArray(c?.Mounts)
+        ? c.Mounts.map((m: any) => `${m.Source || m.Name} -> ${m.Destination} (${m.RW ? 'rw' : 'ro'})`)
+        : []
+      const portMap = c?.NetworkSettings?.Ports || {}
+      const ports: string[] = Object.entries<any>(portMap).map(([k, v]) => {
+        const host = Array.isArray(v) && v[0] ? `${v[0].HostIp || '0.0.0.0'}:${v[0].HostPort}` : 'unmapped'
+        return `${host} -> ${k}`
+      })
+      const health = c?.State?.Health?.Status || (c?.State?.Running ? 'running (no healthcheck)' : c?.State?.Status || 'unknown')
+      const network = Object.keys(c?.NetworkSettings?.Networks || {}).join(', ') || 'none'
+      const restartPolicy = c?.HostConfig?.RestartPolicy?.Name || 'no'
+      return { ok: true, details: { env, mounts, ports, health, network, restartPolicy } }
+    } catch (err: any) {
+      return { ok: false, error: err?.message || 'Failed to parse docker inspect JSON' }
+    }
+  }
+
+  public async runComposeAsync(action: 'up' | 'down', cwd?: string, customYaml?: string): Promise<{ ok: boolean; output: string }> {
     if (typeof window === 'undefined' || !window.electronAPI?.infra?.dockerExec) {
       return { ok: false, output: 'Docker Compose execution requires the Electron desktop app.' }
     }
-    const args = action === 'up' ? ['compose', 'up', '-d'] : ['compose', 'down']
-    const res = await window.electronAPI.infra.dockerExec(args, { cwd, timeoutMs: 60000 })
+    const useStdin = Boolean(customYaml && customYaml.trim())
+    const args = useStdin
+      ? action === 'up'
+        ? ['compose', '-f', '-', 'up', '-d']
+        : ['compose', '-f', '-', 'down']
+      : action === 'up'
+        ? ['compose', 'up', '-d']
+        : ['compose', 'down']
+    const res = await window.electronAPI.infra.dockerExec(args, {
+      cwd,
+      timeoutMs: 60000,
+      ...(useStdin ? { stdin: customYaml } : {}),
+    })
     if (res.ok) await this.refreshContainersFromDaemon()
     return { ok: res.ok, output: [res.stdout, res.stderr].filter(Boolean).join('\n').trim() }
+  }
+
+  public async getK8sContextsAsync(): Promise<{ contexts: string[]; current: string }> {
+    if (typeof window === 'undefined' || !window.electronAPI?.infra?.k8sExec) {
+      return { contexts: [], current: this.clusterName }
+    }
+    const [listRes, curRes] = await Promise.all([
+      window.electronAPI.infra.k8sExec(['config', 'get-contexts', '-o', 'name'], 6000),
+      window.electronAPI.infra.k8sExec(['config', 'current-context'], 6000),
+    ])
+    const contexts = listRes.ok ? listRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : []
+    const current = curRes.ok ? curRes.stdout.trim() : this.clusterName
+    return { contexts, current }
+  }
+
+  public async switchK8sContextAsync(contextName: string): Promise<{ ok: boolean; error?: string }> {
+    if (typeof window === 'undefined' || !window.electronAPI?.infra?.k8sExec) {
+      return { ok: false, error: 'kubectl context switching requires Electron desktop app' }
+    }
+    const res = await window.electronAPI.infra.k8sExec(['config', 'use-context', contextName], 8000)
+    if (res.ok) {
+      this.clusterName = contextName
+      await this.refreshKubernetesFromCluster()
+      return { ok: true }
+    }
+    return { ok: false, error: res.stderr || 'Failed to switch kubeconfig context' }
   }
 
   /**
@@ -905,6 +1003,44 @@ class DockerService {
             tls: Boolean(item.spec?.tls?.length),
           })
         }
+      }
+
+      // Fetch real node & pod metrics if Metrics Server is installed
+      try {
+        const [topNodesRes, topPodsRes] = await Promise.all([
+          window.electronAPI.infra.k8sExec(['top', 'nodes', '--no-headers'], 5000),
+          window.electronAPI.infra.k8sExec(['top', 'pods', '-A', '--no-headers'], 5000),
+        ])
+        if (topNodesRes.ok && topNodesRes.stdout.trim()) {
+          for (const line of topNodesRes.stdout.split(/\r?\n/).filter(Boolean)) {
+            const parts = line.trim().split(/\s+/)
+            // Format: NAME CPU(cores) CPU% MEMORY(bytes) MEMORY%
+            if (parts.length >= 5) {
+              const target = nodes.find((n) => n.name === parts[0])
+              if (target) {
+                target.cpuAllocatedPercent = parseInt(parts[2], 10) || 0
+                target.memAllocatedPercent = parseInt(parts[4], 10) || 0
+              }
+            }
+          }
+        }
+        if (topPodsRes.ok && topPodsRes.stdout.trim()) {
+          for (const line of topPodsRes.stdout.split(/\r?\n/).filter(Boolean)) {
+            const parts = line.trim().split(/\s+/)
+            // Format: NAMESPACE NAME CPU(cores) MEMORY(bytes)
+            if (parts.length >= 4) {
+              const target = pods.find((p) => p.namespace === parts[0] && p.name === parts[1])
+              if (target) {
+                const rawCpu = parts[2]
+                const cpuMillicores = rawCpu.endsWith('m') ? parseInt(rawCpu, 10) : parseFloat(rawCpu) * 1000
+                target.cpuPercent = Math.round((cpuMillicores / 1000) * 100)
+                target.memoryUsageMb = Math.round(this.parseSizeMb(parts[3]))
+              }
+            }
+          }
+        }
+      } catch {
+        // metrics-server optional
       }
 
       // Compute pod count per node

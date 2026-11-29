@@ -44,11 +44,16 @@ import {
   Scissors,
   RotateCcw,
   History,
+  Download,
+  Image as ImageIcon,
+  Plus,
 } from 'lucide-react'
 import { McpService } from '../../services/mcpService'
 import { AiCheckpointService, AiCheckpoint } from '../../services/aiCheckpointService'
 import {
   AiChatMessage,
+  AiAttachmentItem,
+  AiConversationThread,
   AiModelOption,
   AiProvider,
   AiChatMode,
@@ -322,23 +327,25 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     timestamp: Date.now(),
   }
 
-  // Chat State
+  // Chat State (Model-Agnostic Multi-Thread)
   const [messages, setMessages] = useState<AiChatMessage[]>([DEFAULT_WELCOME_MSG])
-  const [messagesModelId, setMessagesModelId] = useState<string>(actModelId)
+  const [activeThreadId, setActiveThreadId] = useState<string>(() =>
+    workspaceRoot ? AiService.getActiveThreadId(workspaceRoot) : 'default'
+  )
+  const [threads, setThreads] = useState<AiConversationThread[]>(() =>
+    workspaceRoot ? AiService.listThreads(workspaceRoot) : []
+  )
   const [messagesWorkspace, setMessagesWorkspace] = useState<string>(workspaceRoot || '')
   const [inputText, setInputText] = useState('')
   const [isStreaming, setIsStreaming] = useState(false)
   const [cancelFn, setCancelFn] = useState<(() => void) | null>(null)
   const [sessionCost, setSessionCost] = useState<number>(0)
   const [workspaceRules, setWorkspaceRules] = useState<{ fileName: string; content: string } | null>(null)
-  const [attachedContext, setAttachedContext] = useState<{
-    type: 'selection' | 'file' | 'problems' | 'terminal' | 'git' | 'workspace'
-    fileName?: string
-    code?: string
-    startLine?: number
-    endLine?: number
-    meta?: Record<string, any>
-  } | null>(null)
+  const [attachments, setAttachments] = useState<AiAttachmentItem[]>([])
+  const attachedContext: AiAttachmentItem | null = attachments[0] || null
+  const [genConfig, setGenConfig] = useState<{ temperature: number; maxOutputTokens: number }>(() =>
+    AiService.getGenerationConfig()
+  )
 
   // Mentions & Slash Command Autocomplete State
   const [mentionOpen, setMentionOpen] = useState(false)
@@ -361,26 +368,26 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     }
   }, [workspaceRoot])
 
-  // Load chat history when project or model changes
+  // Load model-agnostic thread history when workspace or activeThreadId changes
   useEffect(() => {
-    if (workspaceRoot && selectedModelId) {
-      const history = AiService.getChatHistory(workspaceRoot, selectedModelId)
-      if (history && history.length > 0) {
-        setMessages(history)
-      } else {
-        setMessages([DEFAULT_WELCOME_MSG])
-      }
-      setMessagesModelId(selectedModelId)
+    if (workspaceRoot) {
+      const threadMsgs =
+        AiService.getThreadMessages(workspaceRoot, activeThreadId) ||
+        AiService.getChatHistory(workspaceRoot, selectedModelId)
+      setMessages(threadMsgs && threadMsgs.length > 0 ? threadMsgs : [DEFAULT_WELCOME_MSG])
+      setThreads(AiService.listThreads(workspaceRoot))
       setMessagesWorkspace(workspaceRoot)
     }
-  }, [workspaceRoot, selectedModelId])
+  }, [workspaceRoot, activeThreadId])
 
-  // Save chat history whenever messages change
+  // Save chat history into active workspace thread whenever messages update
   useEffect(() => {
-    if (messagesWorkspace && messagesModelId && messages.length > 0) {
-      AiService.saveChatHistory(messagesWorkspace, messagesModelId, messages)
+    if (messagesWorkspace && messages.length > 0) {
+      AiService.saveThreadMessages(messagesWorkspace, activeThreadId, messages)
+      AiService.saveChatHistory(messagesWorkspace, selectedModelId, messages)
+      setThreads(AiService.listThreads(messagesWorkspace))
     }
-  }, [messages, messagesWorkspace, messagesModelId])
+  }, [messages, messagesWorkspace, activeThreadId, selectedModelId])
 
   const handleClearChat = () => {
     AiGuardrailService.resetLoopTracker()
@@ -389,16 +396,38 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     setPreparingToolName(null)
     setCancelFn(null)
     setSessionCost(0)
-    if (workspaceRoot && selectedModelId) {
+    if (workspaceRoot) {
+      AiService.deleteThread(workspaceRoot, activeThreadId)
       AiService.clearChatHistory(workspaceRoot, selectedModelId)
       setMessages([DEFAULT_WELCOME_MSG])
-      setMessagesModelId(selectedModelId)
+      setThreads(AiService.listThreads(workspaceRoot))
       setMessagesWorkspace(workspaceRoot)
-      setAttachedContext(null)
+      setAttachments([])
     } else {
       setMessages([DEFAULT_WELCOME_MSG])
-      setAttachedContext(null)
+      setAttachments([])
     }
+  }
+
+  const handleNewThread = () => {
+    cancelFn?.()
+    setIsStreaming(false)
+    const nextId = `thread-${Date.now()}`
+    if (workspaceRoot) {
+      AiService.setActiveThreadId(workspaceRoot, nextId)
+    }
+    setActiveThreadId(nextId)
+    setMessages([DEFAULT_WELCOME_MSG])
+    setAttachments([])
+    setSessionCost(0)
+  }
+
+  const handleSwitchThread = (threadId: string) => {
+    if (isStreaming) return
+    if (workspaceRoot) {
+      AiService.setActiveThreadId(workspaceRoot, threadId)
+    }
+    setActiveThreadId(threadId)
   }
   const [menuIndex, setMenuIndex] = useState(0)
 
@@ -519,13 +548,18 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const systemPromptForMode = `${AiService.getModeSystemPrompt(chatMode)}\n\n${AiToolsRegistry.getToolsSystemPrompt()}${
     workspaceRules ? `\n\n### Project-Specific Instructions & Guidelines (${workspaceRules.fileName}):\n${workspaceRules.content}` : ''
   }`
-  const tokenBreakdown: TokenBreakdown = AiTokenizer.estimateConversation(
-    systemPromptForMode,
-    messages,
-    inputText,
-    attachedContext,
-    selectedModel.id
-  )
+  const tokenBreakdown: TokenBreakdown = AiTokenizer.calculateBreakdown({
+    systemPrompt: systemPromptForMode,
+    messages: [
+      ...messages,
+      ...(attachments.length > 0
+        ? [{ id: 'draft', role: 'user' as const, content: inputText, attachments, timestamp: Date.now() }]
+        : []),
+    ],
+    currentInput: attachments.length > 0 ? '' : inputText,
+    attachedContext: null,
+    modelId: selectedModel.id,
+  })
 
   const handleToggleAutoApprove = (key: keyof AiAutoApproveSettings, val: boolean | number) => {
     const updated: AiAutoApproveSettings = {
@@ -546,12 +580,25 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   }
 
   /* =========================================================================
-   * 🎯 Context Mentions Resolvers
+   * 🎯 Context Mentions Resolvers (Multi-Attachment + Vision Images)
    * ========================================================================= */
+
+  const addAttachment = (item: AiAttachmentItem) => {
+    const withId: AiAttachmentItem = {
+      ...item,
+      id: item.id || `${item.type}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    }
+    setAttachments((prev) => {
+      const deduped = prev.filter(
+        (existing) => !(existing.type === withId.type && existing.fileName === withId.fileName)
+      )
+      return [...deduped, withId].slice(-8)
+    })
+  }
 
   const handleAttachSelection = () => {
     if (!currentSelection || !currentSelection.text) return
-    setAttachedContext({
+    addAttachment({
       type: 'selection',
       fileName: activeFileName,
       code: currentSelection.text,
@@ -562,7 +609,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
 
   const handleAttachActiveFile = () => {
     if (!activeFileContent) return
-    setAttachedContext({
+    addAttachment({
       type: 'file',
       fileName: activeFileName,
       code: activeFileContent,
@@ -582,7 +629,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       })
     })
 
-    setAttachedContext({
+    addAttachment({
       type: 'problems',
       fileName: `Diagnostics (${errorCount} errors, ${warnCount} warnings)`,
       code: list.join('\n') || 'No active diagnostics found in workspace.',
@@ -592,7 +639,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const handleAttachTerminal = () => {
     const active = terminalService.getActiveTab()
     const buffer = active ? active.buffer.slice(-60).join('\n') : 'No active terminal session.'
-    setAttachedContext({
+    addAttachment({
       type: 'terminal',
       fileName: active ? `Terminal (${active.title})` : 'Terminal Buffer',
       code: buffer,
@@ -606,10 +653,26 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       if (status && status.isRepo) {
         const staged = status.staged.map((s) => `  [Staged] ${s.path}`).join('\n')
         const working = status.working.map((w) => `  [Modified] ${w.path}`).join('\n')
-        summary = `Branch: ${status.branch} (Ahead: ${status.ahead}, Behind: ${status.behind})\n\nStaged Changes:\n${staged || '  (None)'}\n\nWorking Changes:\n${working || '  (None)'}`
+        let diffText = ''
+        if (window.electronAPI?.git?.diff) {
+          try {
+            const firstPath = status.working[0]?.path || status.staged[0]?.path || ''
+            const rawDiff = await window.electronAPI.git.diff({
+              staged: !status.working[0] && Boolean(status.staged[0]),
+              filePath: firstPath || undefined,
+              cwd: workspaceRoot,
+            })
+            if (rawDiff) {
+              diffText = `\n\nWorking Diff (${firstPath || 'HEAD'}):\n${String(rawDiff).slice(0, 6000)}`
+            }
+          } catch {
+            // ignore diff read failures
+          }
+        }
+        summary = `Branch: ${status.branch} (Ahead: ${status.ahead}, Behind: ${status.behind})\n\nStaged Changes:\n${staged || '  (None)'}\n\nWorking Changes:\n${working || '  (None)'}${diffText}`
       }
     }
-    setAttachedContext({
+    addAttachment({
       type: 'git',
       fileName: 'Git Status & Diffs',
       code: summary,
@@ -627,15 +690,34 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     } else if (openFiles && openFiles.length > 0) {
       summary = `Open Files (${openFiles.length}):\n` + openFiles.map((f) => `  📄 ${f.name}`).join('\n')
     }
-    setAttachedContext({
+    addAttachment({
       type: 'workspace',
       fileName: 'Workspace Structure',
       code: summary,
     })
   }
 
-  const handleRemoveAttachment = () => {
-    setAttachedContext(null)
+  const handleAttachImageFile = (file: File) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '')
+      if (!dataUrl) return
+      addAttachment({
+        type: 'image',
+        fileName: file.name,
+        imageDataUrl: dataUrl,
+        mimeType: file.type || 'image/png',
+      })
+    }
+    reader.readAsDataURL(file)
+  }
+
+  const handleRemoveAttachment = (id?: string) => {
+    if (!id) {
+      setAttachments([])
+      return
+    }
+    setAttachments((prev) => prev.filter((item) => item.id !== id))
   }
 
   /* =========================================================================
@@ -684,6 +766,20 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
    * 🛠️ Tool Execution & Multi-Turn Autonomous Loop
    * ========================================================================= */
 
+  const writeWorkspaceFileWithFallback = async (filePath: string, content: string): Promise<boolean> => {
+    try {
+      if (onApplyFileEdit) {
+        return await onApplyFileEdit(filePath, content)
+      }
+      if (typeof window !== 'undefined' && window.electronAPI?.saveFile) {
+        return await window.electronAPI.saveFile(filePath, content)
+      }
+    } catch (err) {
+      console.error('Failed to write workspace file:', err)
+    }
+    return false
+  }
+
   const handleApplyDiff = async (diff: NonNullable<AiToolResult['diff']>): Promise<boolean> => {
     const contentToWrite = diff.fullContent ?? diff.newSnippet
     if (!contentToWrite) return false
@@ -713,16 +809,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       console.warn('Failed to record AI checkpoint snapshot', err)
     }
 
-    let success = false
-    if (onApplyFileEdit) {
-      success = await onApplyFileEdit(targetPath, contentToWrite)
-    } else if (typeof window !== 'undefined' && window.electronAPI?.saveFile) {
-      try {
-        success = await window.electronAPI.saveFile(targetPath, contentToWrite)
-      } catch (err) {
-        console.error('Failed to save file diff:', err)
-      }
-    }
+    const success = await writeWorkspaceFileWithFallback(targetPath, contentToWrite)
 
     if (success) {
       setAppliedDiffs((prev) => ({ ...prev, [diff.filePath]: true, [targetPath]: true }))
@@ -746,15 +833,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   }
 
   const handleRollbackCheckpoint = async (checkpointId: string) => {
-    const success = await AiCheckpointService.rollbackCheckpoint(checkpointId, async (path, content) => {
-      if (onApplyFileEdit) {
-        return await onApplyFileEdit(path, content)
-      }
-      if (typeof window !== 'undefined' && window.electronAPI?.saveFile) {
-        return await window.electronAPI.saveFile(path, content)
-      }
-      return false
-    })
+    const success = await AiCheckpointService.rollbackCheckpoint(checkpointId, writeWorkspaceFileWithFallback)
 
     if (success) {
       const cp = AiCheckpointService.getCheckpoints().find((c) => c.id === checkpointId)
@@ -912,7 +991,12 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
 
       // Capture live token usage & calculate turn cost
       if (chunk.usage) {
-        const turnCost = AiTokenizer.estimateCost(selectedModel.id, chunk.usage.promptTokens, chunk.usage.completionTokens)
+        const turnCost = AiTokenizer.estimateCost(
+          selectedModel.id,
+          chunk.usage.promptTokens,
+          chunk.usage.completionTokens,
+          chunk.usage.cachedInputTokens || 0
+        )
         setSessionCost((prev) => Number((prev + turnCost).toFixed(5)))
         setMessages((prev) =>
           prev.map((msg) =>
@@ -1106,21 +1190,34 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
    * ========================================================================= */
 
   const handleSendMessage = () => {
-    if ((!inputText.trim() && !attachedContext) || isStreaming) return
+    if ((!inputText.trim() && attachments.length === 0) || isStreaming) return
     AiGuardrailService.resetLoopTracker()
 
-    // Smart context optimization for attached files/buffers
-    let optimizedAttachment = attachedContext ? { ...attachedContext } : undefined
-    if (optimizedAttachment?.code && optimizedAttachment.code.length > 30000) {
-      const optimized = AiTokenizer.optimizeContextSnippet(optimizedAttachment.code, 12000)
-      optimizedAttachment.code = optimized.content
-    }
+    // Smart context optimization for all attached files/buffers
+    const optimizedAttachments: AiAttachmentItem[] = attachments.map((att) => {
+      if (att.code && att.code.length > 30000) {
+        const optimized = AiTokenizer.optimizeContextSnippet(att.code, 10000)
+        return { ...att, code: optimized.content }
+      }
+      return { ...att }
+    })
+
+    const primaryNonImage = optimizedAttachments.find((a) => a.type !== 'image')
+    const attachedImages = optimizedAttachments
+      .filter((a) => a.type === 'image' && a.imageDataUrl)
+      .map((a) => ({ dataUrl: a.imageDataUrl!, mimeType: a.mimeType || 'image/png', name: a.fileName }))
 
     const userMsg: AiChatMessage = {
       id: `user-${Date.now()}`,
       role: 'user',
-      content: inputText.trim() || (optimizedAttachment ? `Please inspect the attached ${optimizedAttachment.type}.` : ''),
-      attachment: optimizedAttachment,
+      content:
+        inputText.trim() ||
+        (optimizedAttachments.length > 0
+          ? `Please inspect the ${optimizedAttachments.length} attached context item(s).`
+          : ''),
+      attachment: primaryNonImage,
+      attachments: optimizedAttachments.length > 0 ? optimizedAttachments : undefined,
+      images: attachedImages.length > 0 ? attachedImages : undefined,
       timestamp: Date.now(),
     }
 
@@ -1135,11 +1232,60 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     const newHistory = [...messages, userMsg]
     setMessages([...newHistory, assistantMsg])
     setInputText('')
-    setAttachedContext(null)
+    setAttachments([])
     setMentionOpen(false)
     setSlashOpen(false)
 
     startAssistantStream(assistantMsg, newHistory, 0)
+  }
+
+  const handleCompactChat = () => {
+    if (isStreaming || messages.length <= 3) return
+    const trimmed = AiService.trimConversationHistory(messages, systemPromptForMode, selectedModel.id)
+    const compacted =
+      trimmed.length > 6
+        ? [
+            trimmed[0],
+            {
+              id: `compact-${Date.now()}`,
+              role: 'assistant' as const,
+              content: `_Compacted ${trimmed.length - 5} earlier message(s) to free context budget._`,
+              timestamp: Date.now(),
+            },
+            ...trimmed.slice(-4),
+          ]
+        : trimmed
+    setMessages(compacted)
+    setInputText('')
+    notificationService.notifyInfo('Context Compacted', `Trimmed conversation to ${compacted.length} key messages.`)
+  }
+
+  const handleExportChat = () => {
+    const md = AiService.exportConversationMarkdown(messages)
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `ai-chat-${activeThreadId}-${Date.now()}.md`
+    a.click()
+    URL.revokeObjectURL(url)
+    setInputText('')
+  }
+
+  const handleRegenerateMessage = (assistantMsgId: string) => {
+    if (isStreaming) return
+    const idx = messages.findIndex((m) => m.id === assistantMsgId)
+    if (idx <= 0) return
+    const historyPrior = messages.slice(0, idx)
+    const assistantMsg: AiChatMessage = {
+      id: `assistant-${Date.now()}`,
+      role: 'assistant',
+      content: '',
+      reasoning: '',
+      timestamp: Date.now(),
+    }
+    setMessages([...historyPrior, assistantMsg])
+    startAssistantStream(assistantMsg, historyPrior, 0)
   }
 
   const handleStopStream = () => {
@@ -1182,7 +1328,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   useEffect(() => {
     if (!pendingPrompt) return
     if (pendingPrompt.attachSelection && currentSelection?.text) {
-      setAttachedContext({
+      addAttachment({
         type: 'selection',
         fileName: activeFileName,
         code: currentSelection.text,
@@ -1190,7 +1336,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         endLine: currentSelection.endLine,
       })
     } else if (pendingPrompt.attachFile && activeFileContent) {
-      setAttachedContext({
+      addAttachment({
         type: 'file',
         fileName: activeFileName,
         code: activeFileContent,
@@ -1274,6 +1420,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     { id: 'explain', label: '/explain', desc: 'Explain code logic and architecture', icon: Sparkles, action: () => handleQuickAction('explain') },
     { id: 'run', label: '/run', desc: 'Trigger run profile & inspect output', icon: Play, action: () => handleQuickAction('run') },
     { id: 'docs', label: '/docs', desc: 'Generate comprehensive docstrings', icon: FileText, action: () => handleQuickAction('docs') },
+    { id: 'plan', label: '/plan', desc: 'Switch to read-only Plan Mode', icon: Compass, action: () => { handleSwitchMode('plan'); setInputText('') } },
+    { id: 'act', label: '/act', desc: 'Switch to autonomous Act Mode', icon: Zap, action: () => { handleSwitchMode('act'); setInputText('') } },
+    { id: 'compact', label: '/compact', desc: 'Compact conversation history to free context tokens', icon: Scissors, action: handleCompactChat },
+    { id: 'clear', label: '/clear', desc: 'Clear current conversation thread', icon: Trash2, action: handleClearChat },
+    { id: 'export', label: '/export', desc: 'Export conversation as Markdown (.md)', icon: Download, action: handleExportChat },
   ]
 
   const filteredSlash = SLASH_OPTIONS.filter((s) =>
@@ -1378,11 +1529,20 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           }
 
           return (
-            <div key={idx} className="ai-text-block">
-              {part.split('\n').map((line, lIdx) => (
-                <p key={lIdx} dangerouslySetInnerHTML={{ __html: formatInlineMarkdown(line) }} />
-              ))}
-            </div>
+            <div
+              key={idx}
+              className="ai-text-block"
+              onClick={(e) => {
+                const target = (e.target as HTMLElement)?.closest?.('[data-file-path]') as HTMLElement | null
+                if (target && onOpenFile) {
+                  e.preventDefault()
+                  const fp = target.getAttribute('data-file-path')
+                  const ln = Number(target.getAttribute('data-line') || '0') || undefined
+                  if (fp) onOpenFile(fp, ln)
+                }
+              }}
+              dangerouslySetInnerHTML={{ __html: renderMarkdownBlock(part) }}
+            />
           )
         })}
 
@@ -1522,6 +1682,38 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         </div>
 
         <div className="ai-header-right">
+          {threads.length > 0 && (
+            <select
+              className="mode-select-input glass-interactive"
+              style={{ maxWidth: 112, padding: '2px 6px', fontSize: 10.5 }}
+              value={activeThreadId}
+              onChange={(e) => handleSwitchThread(e.target.value)}
+              title="Switch Conversation Thread (Model-Agnostic)"
+            >
+              {!threads.some((t) => t.id === activeThreadId) && (
+                <option value={activeThreadId}>Current Thread</option>
+              )}
+              {threads.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.title} ({t.messageCount})
+                </option>
+              ))}
+            </select>
+          )}
+          <button
+            className="icon-btn glass-interactive"
+            onClick={handleNewThread}
+            title="New Conversation Thread"
+          >
+            <Plus size={13} />
+          </button>
+          <button
+            className="icon-btn glass-interactive"
+            onClick={handleExportChat}
+            title="Export Conversation as Markdown (.md)"
+          >
+            <Download size={13} />
+          </button>
           <button
             className="icon-btn glass-interactive"
             onClick={handleClearChat}
@@ -1702,6 +1894,51 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                     </option>
                   ))}
                 </select>
+              </div>
+
+              <div className="mode-setting-card glass-subcard">
+                <div className="mode-setting-header">
+                  <div className="mode-setting-title">
+                    <Sliders size={14} className="text-cyan" />
+                    <span>Generation Parameters</span>
+                  </div>
+                  <span className="mode-role-badge">Temp {genConfig.temperature.toFixed(1)} · {genConfig.maxOutputTokens} tok</span>
+                </div>
+                <div style={{ display: 'flex', gap: 12, alignItems: 'center', marginTop: 6, flexWrap: 'wrap' }}>
+                  <label style={{ flex: 1, minWidth: 140, fontSize: 11, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <span>Temperature ({genConfig.temperature.toFixed(2)})</span>
+                    <input
+                      type="range"
+                      min="0"
+                      max="1"
+                      step="0.05"
+                      value={genConfig.temperature}
+                      onChange={(e) => {
+                        const next = { ...genConfig, temperature: Number(e.target.value) }
+                        setGenConfig(next)
+                        AiService.saveGenerationConfig(next)
+                      }}
+                    />
+                  </label>
+                  <label style={{ minWidth: 130, fontSize: 11, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <span>Max Output Tokens</span>
+                    <select
+                      className="mode-select-input glass-interactive"
+                      value={genConfig.maxOutputTokens}
+                      onChange={(e) => {
+                        const next = { ...genConfig, maxOutputTokens: Number(e.target.value) || 8192 }
+                        setGenConfig(next)
+                        AiService.saveGenerationConfig(next)
+                      }}
+                    >
+                      <option value={2048}>2,048 tokens</option>
+                      <option value={4096}>4,096 tokens</option>
+                      <option value={8192}>8,192 tokens</option>
+                      <option value={16384}>16,384 tokens</option>
+                      <option value={32768}>32,768 tokens</option>
+                    </select>
+                  </label>
+                </div>
               </div>
             </div>
           )}
@@ -2027,6 +2264,32 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                         </div>
 
                         <div className="tool-dropdown-header-right">
+                          {(() => {
+                            const pendingDiffs = (msg.toolResults || [])
+                              .map((r) => r.diff)
+                              .filter((d): d is NonNullable<AiToolResult['diff']> =>
+                                Boolean(d && !appliedDiffs[d.filePath] && !d.applied)
+                              )
+                            if (pendingDiffs.length >= 2) {
+                              return (
+                                <button
+                                  className="apply-diff-btn glass-interactive"
+                                  style={{ marginRight: 6 }}
+                                  onClick={async (e) => {
+                                    e.stopPropagation()
+                                    for (const d of pendingDiffs) {
+                                      await handleApplyDiff(d)
+                                    }
+                                  }}
+                                  title="Apply all proposed file diffs in this turn"
+                                >
+                                  <CheckCircle2 size={11} />
+                                  <span>Apply All ({pendingDiffs.length})</span>
+                                </button>
+                              )
+                            }
+                            return null
+                          })()}
                           {anyPending && <span className="dropdown-status-badge pending">Approval Required</span>}
                           {anyExecuting && <span className="dropdown-status-badge executing">Running...</span>}
                           {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
@@ -2516,10 +2779,42 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                   </div>
                 )}
 
-                {/* Message text / code blocks */}
-                {(isUser || stripToolCallBlocks(msg.content).trim().length > 0) && (
+                {/* Message text / code blocks / attached images */}
+                {(isUser || stripToolCallBlocks(msg.content).trim().length > 0 || (msg.images && msg.images.length > 0)) && (
                   <div className={`message-bubble ${isUser ? 'user-bubble' : 'assistant-bubble'}`}>
+                    {msg.images && msg.images.length > 0 && (
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
+                        {msg.images.map((img, iIdx) => (
+                          <img
+                            key={iIdx}
+                            src={img.dataUrl}
+                            alt={img.name || `image-${iIdx}`}
+                            style={{ maxHeight: 110, maxWidth: 160, borderRadius: 6, border: '1px solid rgba(255,255,255,0.12)', objectFit: 'cover' }}
+                          />
+                        ))}
+                      </div>
+                    )}
                     {renderMessageContent(msg)}
+                    {!isUser && !isStreaming && msg.id !== 'welcome' && (
+                      <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 6, opacity: 0.78 }}>
+                        <button
+                          className="code-action-btn glass-interactive"
+                          onClick={() => handleCopyCode(stripToolCallBlocks(msg.content), `${msg.id}-full`)}
+                          title="Copy full response"
+                        >
+                          {copiedCodeId === `${msg.id}-full` ? <Check size={10} /> : <Copy size={10} />}
+                          <span>{copiedCodeId === `${msg.id}-full` ? 'Copied' : 'Copy'}</span>
+                        </button>
+                        <button
+                          className="code-action-btn glass-interactive"
+                          onClick={() => handleRegenerateMessage(msg.id)}
+                          title="Regenerate response from this point"
+                        >
+                          <RotateCcw size={10} />
+                          <span>Regenerate</span>
+                        </button>
+                      </div>
+                    )}
                     {!isUser && msg.usage && (
                       <div className="message-usage-footer">
                         <Cpu size={9} className="usage-icon" />
@@ -2532,7 +2827,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                           </span>
                         )}
                         <span className="usage-item cost">
-                          ${AiTokenizer.estimateCost(selectedModel.id, msg.usage.promptTokens, msg.usage.completionTokens).toFixed(4)}
+                          ${AiTokenizer.estimateCost(selectedModel.id, msg.usage.promptTokens, msg.usage.completionTokens, msg.usage.cachedInputTokens || 0).toFixed(4)}
                         </span>
                       </div>
                     )}
@@ -2608,22 +2903,30 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           </div>
         )}
 
-        {/* Active attachment pill if selected */}
-        {attachedContext && (
-          <div className="attachment-active-bar glass-pill">
-            <div className="attachment-details">
-              <Paperclip size={12} className="attach-icon" />
-              <span className="attach-type">{attachedContext.type.toUpperCase()}:</span>
-              <span className="attach-name">{attachedContext.fileName || attachedContext.type}</span>
-              {attachedContext.startLine && (
-                <span className="attach-meta">
-                  (Lines {attachedContext.startLine}-{attachedContext.endLine})
-                </span>
-              )}
-            </div>
-            <button className="remove-attach-btn" onClick={handleRemoveAttachment}>
-              <X size={12} />
-            </button>
+        {/* Multi-Attachment Pills Bar */}
+        {attachments.length > 0 && (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 6 }}>
+            {attachments.map((att, aIdx) => (
+              <div key={att.id || aIdx} className="attachment-active-bar glass-pill" style={{ margin: 0 }}>
+                <div className="attachment-details">
+                  {att.type === 'image' && att.imageDataUrl ? (
+                    <img src={att.imageDataUrl} alt={att.fileName || 'img'} style={{ width: 16, height: 16, borderRadius: 3, objectFit: 'cover' }} />
+                  ) : (
+                    <Paperclip size={11} className="attach-icon" />
+                  )}
+                  <span className="attach-type">{att.type.toUpperCase()}:</span>
+                  <span className="attach-name">{att.fileName || att.type}</span>
+                  {att.startLine && (
+                    <span className="attach-meta">
+                      (L{att.startLine}-{att.endLine})
+                    </span>
+                  )}
+                </div>
+                <button className="remove-attach-btn" onClick={() => handleRemoveAttachment(att.id)}>
+                  <X size={11} />
+                </button>
+              </div>
+            ))}
           </div>
         )}
 
@@ -2658,6 +2961,21 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             <Layers size={11} />
             <span>Attach File</span>
           </button>
+
+          <label className="quick-chip" style={{ cursor: 'pointer' }} title="Attach vision image (PNG/JPEG/WebP)">
+            <ImageIcon size={11} />
+            <span>Attach Image</span>
+            <input
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif"
+              style={{ display: 'none' }}
+              onChange={(e) => {
+                const f = e.target.files?.[0]
+                if (f) handleAttachImageFile(f)
+                e.currentTarget.value = ''
+              }}
+            />
+          </label>
 
           <button className="quick-chip" onClick={() => handleQuickAction('fix')} title="Diagnose and repair problems">
             <ShieldCheck size={11} className="chip-icon success" />
@@ -2858,7 +3176,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
               <button
                 className="action-send-btn send"
                 onClick={handleSendMessage}
-                disabled={!inputText.trim() && !attachedContext}
+                disabled={!inputText.trim() && attachments.length === 0}
                 title="Send Prompt (Enter)"
               >
                 <ArrowUp size={14} />
@@ -2967,8 +3285,115 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
 
 function formatInlineMarkdown(text: string): string {
   const escaped = escapeHtml(text)
+    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label: string, href: string) => {
+      const m = href.match(/^(.+?)(?::(\d+))?$/)
+      const fp = m?.[1] || href
+      const ln = m?.[2] || ''
+      if (/^https?:\/\//i.test(href)) {
+        return `<a href="${href}" target="_blank" rel="noreferrer">${label}</a>`
+      }
+      return `<a href="#" data-file-path="${fp}" data-line="${ln}" style="color:#64D2FF;text-decoration:underline">${label}</a>`
+    })
     .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
+    .replace(/~~(.*?)~~/g, '<del>$1</del>')
     .replace(/\*(.*?)\*/g, '<em>$1</em>')
-    .replace(/`([^`]+)`/g, '<code class="inline-code">$1</code>')
+    .replace(/`([^`]+)`/g, (_, code: string) => {
+      const pathMatch = code.match(/^([a-zA-Z0-9_./\\-]+\.[a-zA-Z0-9]+)(?::(\d+))?$/)
+      if (pathMatch) {
+        return `<code class="inline-code" data-file-path="${pathMatch[1]}" data-line="${pathMatch[2] || ''}" style="cursor:pointer;text-decoration:underline dotted">${code}</code>`
+      }
+      return `<code class="inline-code">${code}</code>`
+    })
   return sanitizeHtml(escaped)
+}
+
+function renderMarkdownBlock(markdown: string): string {
+  const lines = markdown.split(/\r?\n/)
+  const html: string[] = []
+  let i = 0
+
+  while (i < lines.length) {
+    const line = lines[i]
+    const trimmed = line.trim()
+
+    if (!trimmed) {
+      i++
+      continue
+    }
+
+    // Headings (# .. ####)
+    const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/)
+    if (hMatch) {
+      const level = Math.min(4, hMatch[1].length)
+      const sizes = ['1.15em', '1.08em', '1.02em', '0.96em']
+      html.push(`<h${level} style="margin:8px 0 4px;font-size:${sizes[level - 1]};font-weight:700">${formatInlineMarkdown(hMatch[2])}</h${level}>`)
+      i++
+      continue
+    }
+
+    // Horizontal rule
+    if (/^[-*_]{3,}$/.test(trimmed)) {
+      html.push('<hr style="border:none;border-top:1px solid rgba(255,255,255,0.12);margin:8px 0" />')
+      i++
+      continue
+    }
+
+    // Blockquote
+    if (trimmed.startsWith('>')) {
+      const quoteLines: string[] = []
+      while (i < lines.length && lines[i].trim().startsWith('>')) {
+        quoteLines.push(formatInlineMarkdown(lines[i].trim().replace(/^>\s?/, '')))
+        i++
+      }
+      html.push(`<blockquote style="border-left:3px solid rgba(100,210,255,0.5);padding-left:10px;margin:6px 0;opacity:0.88">${quoteLines.join('<br/>')}</blockquote>`)
+      continue
+    }
+
+    // Markdown Table
+    if (trimmed.startsWith('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|/.test(lines[i + 1])) {
+      const parseCells = (row: string) =>
+        row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => formatInlineMarkdown(c.trim()))
+      const headers = parseCells(lines[i])
+      i += 2
+      const rows: string[][] = []
+      while (i < lines.length && lines[i].trim().startsWith('|')) {
+        rows.push(parseCells(lines[i]))
+        i++
+      }
+      const thHtml = headers.map((h) => `<th style="text-align:left;padding:4px 8px;border-bottom:1px solid rgba(255,255,255,0.18)">${h}</th>`).join('')
+      const bodyHtml = rows
+        .map((r) => `<tr>${r.map((c) => `<td style="padding:4px 8px;border-bottom:1px solid rgba(255,255,255,0.06)">${c}</td>`).join('')}</tr>`)
+        .join('')
+      html.push(`<table style="width:100%;border-collapse:collapse;font-size:0.92em;margin:6px 0"><thead><tr>${thHtml}</tr></thead><tbody>${bodyHtml}</tbody></table>`)
+      continue
+    }
+
+    // Unordered list
+    if (/^[-*+]\s+/.test(trimmed)) {
+      const items: string[] = []
+      while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())) {
+        items.push(`<li style="margin:2px 0">${formatInlineMarkdown(lines[i].trim().replace(/^[-*+]\s+/, ''))}</li>`)
+        i++
+      }
+      html.push(`<ul style="margin:4px 0 4px 18px;padding:0">${items.join('')}</ul>`)
+      continue
+    }
+
+    // Ordered list
+    if (/^\d+\.\s+/.test(trimmed)) {
+      const items: string[] = []
+      while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
+        items.push(`<li style="margin:2px 0">${formatInlineMarkdown(lines[i].trim().replace(/^\d+\.\s+/, ''))}</li>`)
+        i++
+      }
+      html.push(`<ol style="margin:4px 0 4px 18px;padding:0">${items.join('')}</ol>`)
+      continue
+    }
+
+    // Default paragraph
+    html.push(`<p style="margin:4px 0">${formatInlineMarkdown(line)}</p>`)
+    i++
+  }
+
+  return sanitizeHtml(html.join(''))
 }

@@ -519,8 +519,119 @@
   transition: background 0.15s;
 }
 
+.ag-btn-secondary.sm {
+  padding: 5px 10px;
+  font-size: 10.5px;
+}
+
+.ag-btn-secondary.full {
+  width: 100%;
+}
+
 .ag-btn-secondary:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.12);
+}
+
+.ag-btn-secondary:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+/* Manual Install Fallback & AI Chat Fallback Cards */
+.ag-manual-install-wrap {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ag-manual-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px dashed rgba(255, 255, 255, 0.14);
+  color: rgba(235, 235, 245, 0.78);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.ag-manual-toggle:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(90, 200, 250, 0.35);
+}
+
+.ag-manual-card {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(8, 12, 20, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  text-align: left;
+  box-sizing: border-box;
+}
+
+.ag-manual-cmd-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ag-manual-cmd {
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  white-space: nowrap;
+  padding: 5px 8px;
+  border-radius: 5px;
+  background: rgba(0, 0, 0, 0.45);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10px;
+  color: #7dd3fc;
+}
+
+.ag-manual-hint {
+  font-size: 10px;
+  line-height: 1.45;
+  color: rgba(235, 235, 245, 0.62);
+}
+
+.ag-fallback-box {
+  width: 100%;
+  margin-top: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  box-sizing: border-box;
+}
+
+.ag-fallback-label {
+  font-size: 10.5px;
+  color: rgba(235, 235, 245, 0.68);
+  line-height: 1.4;
+}
+
+.ag-fallback-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
 }
 
 .ag-link-btn {

@@ -4,6 +4,8 @@ import {
   AiChatMode,
   AiStreamChunk,
   AiChatMessage,
+  AiAttachmentItem,
+  AiConversationThread,
   AiAutoApproveSettings,
   AutoApprovePreset,
 } from '@sdk/types'
@@ -314,6 +316,11 @@ export class AiService {
     if (typeof localStorage === 'undefined' || !workspaceRoot) return null
     try {
       const encoded = this.encodeStorageKeyPart(workspaceRoot)
+      const unifiedKey = `indoctrinated_ai_unified_history_${encoded}`
+      const unifiedRaw = localStorage.getItem(unifiedKey)
+      if (unifiedRaw) {
+        return JSON.parse(unifiedRaw) as AiChatMessage[]
+      }
       const key = `indoctrinated_ai_history_${encoded}_${modelId}`
       let raw = localStorage.getItem(key)
       // Backward compatibility fallback for existing ASCII btoa keys
@@ -336,18 +343,16 @@ export class AiService {
   static saveChatHistory(workspaceRoot: string, modelId: string, messages: AiChatMessage[]): void {
     if (typeof localStorage === 'undefined' || !workspaceRoot) return
     try {
-      // Hard truncate history to avoid localStorage quota issues
       let historyToSave = messages
-      // Keep a sliding window of up to 40 messages (welcome + 39 most recent) to prevent localStorage bloat
-      // while preserving full multi-turn conversational continuity.
       if (historyToSave.length > 40) {
         const welcome = historyToSave[0]
         const recent = historyToSave.slice(-39)
         historyToSave = [welcome, ...recent]
       }
-
-      const key = `indoctrinated_ai_history_${this.encodeStorageKeyPart(workspaceRoot)}_${modelId}`
-      localStorage.setItem(key, JSON.stringify(historyToSave))
+      const encoded = this.encodeStorageKeyPart(workspaceRoot)
+      const json = JSON.stringify(historyToSave)
+      localStorage.setItem(`indoctrinated_ai_unified_history_${encoded}`, json)
+      localStorage.setItem(`indoctrinated_ai_history_${encoded}_${modelId}`, json)
     } catch (err) {
       console.warn('Failed to save chat history', err)
     }
@@ -356,7 +361,9 @@ export class AiService {
   static clearChatHistory(workspaceRoot: string, modelId: string): void {
     if (typeof localStorage === 'undefined' || !workspaceRoot) return
     try {
-      const key = `indoctrinated_ai_history_${this.encodeStorageKeyPart(workspaceRoot)}_${modelId}`
+      const encoded = this.encodeStorageKeyPart(workspaceRoot)
+      localStorage.removeItem(`indoctrinated_ai_unified_history_${encoded}`)
+      const key = `indoctrinated_ai_history_${encoded}_${modelId}`
       localStorage.removeItem(key)
       try {
         localStorage.removeItem(`indoctrinated_ai_history_${btoa(workspaceRoot)}_${modelId}`)
@@ -366,6 +373,136 @@ export class AiService {
     } catch (err) {
       console.warn('Failed to clear chat history', err)
     }
+  }
+
+  static listThreads(workspaceRoot: string): AiConversationThread[] {
+    if (typeof localStorage === 'undefined' || !workspaceRoot) return []
+    try {
+      const raw = localStorage.getItem(`indoctrinated_ai_threads_${this.encodeStorageKeyPart(workspaceRoot)}`)
+      if (raw) {
+        const parsed = JSON.parse(raw) as AiConversationThread[]
+        if (Array.isArray(parsed)) return parsed
+      }
+    } catch {
+      // ignore
+    }
+    return []
+  }
+
+  static getActiveThreadId(workspaceRoot: string): string {
+    if (typeof localStorage === 'undefined' || !workspaceRoot) return 'default'
+    return localStorage.getItem(`indoctrinated_ai_active_thread_${this.encodeStorageKeyPart(workspaceRoot)}`) || 'default'
+  }
+
+  static setActiveThreadId(workspaceRoot: string, threadId: string): void {
+    if (typeof localStorage === 'undefined' || !workspaceRoot) return
+    try {
+      localStorage.setItem(`indoctrinated_ai_active_thread_${this.encodeStorageKeyPart(workspaceRoot)}`, threadId)
+    } catch {
+      // ignore
+    }
+  }
+
+  static getThreadMessages(workspaceRoot: string, threadId: string): AiChatMessage[] | null {
+    if (typeof localStorage === 'undefined' || !workspaceRoot) return null
+    try {
+      const key = `indoctrinated_ai_thread_msgs_${this.encodeStorageKeyPart(workspaceRoot)}_${threadId}`
+      const raw = localStorage.getItem(key)
+      if (raw) return JSON.parse(raw) as AiChatMessage[]
+      if (threadId === 'default') {
+        const legacy = localStorage.getItem(`indoctrinated_ai_unified_history_${this.encodeStorageKeyPart(workspaceRoot)}`)
+        if (legacy) return JSON.parse(legacy) as AiChatMessage[]
+      }
+    } catch {
+      // ignore
+    }
+    return null
+  }
+
+  static saveThreadMessages(workspaceRoot: string, threadId: string, messages: AiChatMessage[], title?: string): void {
+    if (typeof localStorage === 'undefined' || !workspaceRoot) return
+    try {
+      let trimmed = messages
+      if (trimmed.length > 50) {
+        trimmed = [trimmed[0], ...trimmed.slice(-49)]
+      }
+      const encWs = this.encodeStorageKeyPart(workspaceRoot)
+      localStorage.setItem(`indoctrinated_ai_thread_msgs_${encWs}_${threadId}`, JSON.stringify(trimmed))
+
+      const firstUser = messages.find((m) => m.role === 'user' && !m.isInternalToolResult)
+      const derivedTitle = title || (firstUser ? firstUser.content.trim().slice(0, 42) : 'New Thread')
+      const existing = this.listThreads(workspaceRoot)
+      const idx = existing.findIndex((t) => t.id === threadId)
+      const meta: AiConversationThread = {
+        id: threadId,
+        title: derivedTitle || 'Conversation',
+        updatedAt: Date.now(),
+        messageCount: messages.length,
+      }
+      if (idx >= 0) {
+        existing[idx] = { ...existing[idx], ...meta, title: firstUser ? meta.title : existing[idx].title }
+      } else {
+        existing.unshift(meta)
+      }
+      localStorage.setItem(`indoctrinated_ai_threads_${encWs}`, JSON.stringify(existing.slice(0, 25)))
+    } catch (err) {
+      console.warn('Failed to save thread', err)
+    }
+  }
+
+  static deleteThread(workspaceRoot: string, threadId: string): void {
+    if (typeof localStorage === 'undefined' || !workspaceRoot) return
+    try {
+      const encWs = this.encodeStorageKeyPart(workspaceRoot)
+      localStorage.removeItem(`indoctrinated_ai_thread_msgs_${encWs}_${threadId}`)
+      const next = this.listThreads(workspaceRoot).filter((t) => t.id !== threadId)
+      localStorage.setItem(`indoctrinated_ai_threads_${encWs}`, JSON.stringify(next))
+    } catch {
+      // ignore
+    }
+  }
+
+  static getGenerationConfig(): { temperature: number; maxOutputTokens: number } {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const raw = localStorage.getItem('indoctrinated_ai_gen_config')
+        if (raw) {
+          const parsed = JSON.parse(raw)
+          return {
+            temperature: typeof parsed.temperature === 'number' ? parsed.temperature : 0.2,
+            maxOutputTokens: typeof parsed.maxOutputTokens === 'number' ? parsed.maxOutputTokens : 8192,
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return { temperature: 0.2, maxOutputTokens: 8192 }
+  }
+
+  static saveGenerationConfig(config: { temperature: number; maxOutputTokens: number }): void {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('indoctrinated_ai_gen_config', JSON.stringify(config))
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  static exportConversationMarkdown(messages: AiChatMessage[]): string {
+    return messages
+      .filter((m) => !m.isInternalToolResult)
+      .map((m) => {
+        const header = m.role === 'user' ? '## User' : m.role === 'assistant' ? '## Assistant' : '## System'
+        const body = m.content?.trim() || ''
+        const tools =
+          m.toolCalls && m.toolCalls.length > 0
+            ? `\n\n_Tools invoked: ${m.toolCalls.map((t) => t.toolName).join(', ')}_`
+            : ''
+        return `${header}\n\n${body}${tools}`
+      })
+      .join('\n\n---\n\n')
   }
 
   static getSettings(): AiSettingsMap {
@@ -839,23 +976,38 @@ Your objective is to autonomously execute implementation plans, write high-quali
     const formattedMessages = messages.map((m, idx) => {
       let content = m.content
 
-      if (m.attachment) {
-        if (m.attachment.type === 'selection' || m.attachment.type === 'file') {
-          const lang = m.attachment.fileName?.split('.').pop() || 'text'
-          const header = `\n\n\`\`\`${lang}\n// File: ${m.attachment.fileName || 'active_file'}${
-            m.attachment.startLine ? ` (Lines ${m.attachment.startLine}-${m.attachment.endLine})` : ''
-          }\n${m.attachment.code || ''}\n\`\`\`\n`
-          content = `${content}${header}`
-        } else if (m.attachment.type === 'problems') {
-          content = `${content}\n\n\`\`\`diagnostics\n// Active LSP / Compiler Problems:\n${m.attachment.code || 'No active problems.'}\n\`\`\`\n`
-        } else if (m.attachment.type === 'terminal') {
-          content = `${content}\n\n\`\`\`terminal-buffer\n// Recent Terminal Output:\n${m.attachment.code || ''}\n\`\`\`\n`
-        } else if (m.attachment.type === 'git') {
-          content = `${content}\n\n\`\`\`git-status\n// Git Repository Status & Diffs:\n${m.attachment.code || ''}\n\`\`\`\n`
-        } else if (m.attachment.type === 'workspace') {
-          content = `${content}\n\n\`\`\`workspace-tree\n// Workspace Directory Summary:\n${m.attachment.code || ''}\n\`\`\`\n`
+      const formatAttachmentBlock = (att: AiAttachmentItem): string => {
+        if (att.type === 'selection' || att.type === 'file') {
+          const lang = att.fileName?.split('.').pop() || 'text'
+          return `\n\n\`\`\`${lang}\n// File: ${att.fileName || 'active_file'}${
+            att.startLine ? ` (Lines ${att.startLine}-${att.endLine})` : ''
+          }\n${att.code || ''}\n\`\`\`\n`
+        } else if (att.type === 'problems') {
+          return `\n\n\`\`\`diagnostics\n// Active LSP / Compiler Problems:\n${att.code || 'No active problems.'}\n\`\`\`\n`
+        } else if (att.type === 'terminal') {
+          return `\n\n\`\`\`terminal-buffer\n// Recent Terminal Output:\n${att.code || ''}\n\`\`\`\n`
+        } else if (att.type === 'git') {
+          return `\n\n\`\`\`git-status\n// Git Repository Status & Diffs:\n${att.code || ''}\n\`\`\`\n`
+        } else if (att.type === 'workspace') {
+          return `\n\n\`\`\`workspace-tree\n// Workspace Directory Summary:\n${att.code || ''}\n\`\`\`\n`
         }
+        return ''
       }
+
+      const allAttachments: AiAttachmentItem[] = [
+        ...(m.attachment ? [m.attachment] : []),
+        ...(m.attachments || []),
+      ]
+      for (const att of allAttachments) {
+        content = `${content}${formatAttachmentBlock(att)}`
+      }
+
+      const collectedImages = [
+        ...(m.images || []),
+        ...allAttachments
+          .filter((a) => a.type === 'image' && a.imageDataUrl)
+          .map((a) => ({ dataUrl: a.imageDataUrl!, mimeType: a.mimeType || 'image/png' })),
+      ]
 
       if (m.toolResults && m.toolResults.length > 0) {
         const nextMsg = messages[idx + 1]
@@ -881,6 +1033,7 @@ Your objective is to autonomously execute implementation plans, write high-quali
       return {
         role: m.role,
         content,
+        ...(collectedImages.length > 0 ? { images: collectedImages } : {}),
       }
     })
 
@@ -897,6 +1050,7 @@ Your objective is to autonomously execute implementation plans, write high-quali
       }
     }
 
+    const genConfig = this.getGenerationConfig()
     const requestOptions = {
       provider: model.provider,
       model: model.id,
@@ -905,8 +1059,8 @@ Your objective is to autonomously execute implementation plans, write high-quali
       endpoint: providerSettings.endpoint,
       mode: effectiveMode,
       disableTools,
-      temperature: streamOpts.temperature,
-      maxOutputTokens: streamOpts.maxOutputTokens,
+      temperature: streamOpts.temperature ?? genConfig.temperature,
+      maxOutputTokens: streamOpts.maxOutputTokens ?? genConfig.maxOutputTokens,
       extraTools,
     }
 

@@ -219,7 +219,25 @@ class AntigravityAcpService {
     }
   }
 
-  public async installCli(): Promise<AcpInstallResult> {
+  public getManualInstallCommand(command?: string, platformOverride?: string): string {
+    const cmd = (command || this.profile.command || 'agy').trim()
+    if (cmd === 'gemini') {
+      return 'npm install -g @google/gemini-cli'
+    }
+    const platform =
+      platformOverride ||
+      (typeof navigator !== 'undefined' && /win/i.test(navigator.platform)
+        ? 'win32'
+        : typeof process !== 'undefined'
+          ? process.platform
+          : 'linux')
+    if (platform === 'win32') {
+      return 'irm https://antigravity.google/cli/install.ps1 | iex'
+    }
+    return 'curl -fsSL https://antigravity.google/cli/install.sh | bash'
+  }
+
+  public async installCli(command?: string): Promise<AcpInstallResult> {
     if (!this.isElectronAvailable()) {
       return {
         success: false,
@@ -228,12 +246,20 @@ class AntigravityAcpService {
       }
     }
     this.attachIpcEvents()
-    const res = await window.electronAPI!.antigravity.installCli()
+    const target = (command || this.profile.command || 'agy').trim()
+    const res = await window.electronAPI!.antigravity.installCli(target)
     if (res.binary) {
       this.status = { ...this.status, binary: res.binary }
       this.notifyStatus()
     }
     return res
+  }
+
+  public async selectExecutable(): Promise<string | null> {
+    if (!this.isElectronAvailable() || !window.electronAPI?.antigravity?.selectExecutable) {
+      return null
+    }
+    return await window.electronAPI.antigravity.selectExecutable()
   }
 
   public async launchCliLogin(command?: string): Promise<boolean> {

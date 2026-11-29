@@ -115,7 +115,12 @@ class CryptoDevToolsService {
     }
   }
 
-  public generateSampleJwt(subject = 'usr_9842a', role = 'admin', expiresInSec = 3600): string {
+  public generateSampleJwt(
+    subject = 'usr_9842a',
+    role = 'admin',
+    expiresInSec = 3600,
+    secret = 'my-256-bit-secret'
+  ): string {
     const now = Math.floor(Date.now() / 1000)
     const header = { alg: 'HS256', typ: 'JWT', kid: 'indoctrinated_key_01' }
     const payload = {
@@ -133,7 +138,7 @@ class CryptoDevToolsService {
 
     const encHeader = this.base64UrlEncode(JSON.stringify(header))
     const encPayload = this.base64UrlEncode(JSON.stringify(payload))
-    const sigHex = this.sha256Hex(`${encHeader}.${encPayload}.indoctrinated-secret`)
+    const sigHex = this.hmacSha256(`${encHeader}.${encPayload}`, secret)
     const sigBytes = new Uint8Array(sigHex.match(/.{1,2}/g)?.map((byte) => parseInt(byte, 16)) || [])
     let bin = ''
     sigBytes.forEach((b) => (bin += String.fromCharCode(b)))
@@ -205,6 +210,163 @@ class CryptoDevToolsService {
     return { valid: ok, algorithm: alg, reason: ok ? undefined : 'Signature mismatch' }
   }
 
+  private pemToDerBytes(pem: string): Uint8Array {
+    const b64 = pem
+      .replace(/-----BEGIN [^-]+-----/g, '')
+      .replace(/-----END [^-]+-----/g, '')
+      .replace(/\s+/g, '')
+    const bin = atob(b64)
+    const out = new Uint8Array(bin.length)
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+    return out
+  }
+
+  private bytesToBase64Url(bytes: Uint8Array): string {
+    let bin = ''
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i])
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+  }
+
+  private base64UrlToBytes(b64url: string): Uint8Array {
+    let b64 = b64url.replace(/-/g, '+').replace(/_/g, '/')
+    while (b64.length % 4) b64 += '='
+    const bin = atob(b64)
+    const out = new Uint8Array(bin.length)
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+    return out
+  }
+
+  /**
+   * Sign an asymmetric RS256, ES256 (P-256), or EdDSA (Ed25519) JWT from a PKCS#8 private key PEM.
+   */
+  public async signJwtAsymmetricAsync(
+    payload: Record<string, any>,
+    privateKeyPem: string,
+    alg: 'RS256' | 'ES256' | 'EdDSA' = 'ES256',
+    kid?: string
+  ): Promise<string> {
+    const subtle = globalThis.crypto?.subtle
+    if (!subtle) throw new Error('Web Crypto API is unavailable.')
+    const header: Record<string, any> = { alg, typ: 'JWT', ...(kid ? { kid } : {}) }
+    const signingInput = `${this.base64UrlEncode(JSON.stringify(header))}.${this.base64UrlEncode(JSON.stringify(payload))}`
+    const pkcs8 = this.pemToDerBytes(privateKeyPem)
+    const importAlgo =
+      alg === 'RS256'
+        ? { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }
+        : alg === 'ES256'
+          ? { name: 'ECDSA', namedCurve: 'P-256' }
+          : { name: 'Ed25519' }
+    const signAlgo =
+      alg === 'RS256'
+        ? { name: 'RSASSA-PKCS1-v1_5' }
+        : alg === 'ES256'
+          ? { name: 'ECDSA', hash: 'SHA-256' }
+          : { name: 'Ed25519' }
+    const key = await subtle.importKey('pkcs8', pkcs8 as BufferSource, importAlgo, false, ['sign'])
+    const sigBuf = await subtle.sign(signAlgo, key, new TextEncoder().encode(signingInput))
+    return `${signingInput}.${this.bytesToBase64Url(new Uint8Array(sigBuf))}`
+  }
+
+  /**
+   * Verify an RS256 / ES256 / EdDSA JWT against an SPKI public key PEM, a single JWK JSON object, or a JWKS `{ keys: [...] }`.
+   */
+  public async verifyJwtAsymmetricAsync(
+    token: string,
+    publicKeyOrJwkInput: string
+  ): Promise<{ valid: boolean; algorithm: string; matchedKid?: string; reason?: string }> {
+    const parts = token.trim().split('.')
+    if (parts.length !== 3) {
+      return { valid: false, algorithm: 'unknown', reason: 'JWT must have 3 dot-separated segments' }
+    }
+    const decoded = this.decodeJwt(token)
+    if (decoded.error) return { valid: false, algorithm: 'unknown', reason: decoded.error }
+    const alg = String(decoded.header?.alg || '').toUpperCase()
+    const kid = decoded.header?.kid ? String(decoded.header.kid) : undefined
+    const subtle = globalThis.crypto?.subtle
+    if (!subtle) return { valid: false, algorithm: alg, reason: 'Web Crypto API unavailable' }
+
+    const importAlgo =
+      alg === 'RS256'
+        ? { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }
+        : alg === 'ES256'
+          ? { name: 'ECDSA', namedCurve: 'P-256' }
+          : alg === 'EDDSA'
+            ? { name: 'Ed25519' }
+            : null
+    if (!importAlgo) {
+      return { valid: false, algorithm: alg, reason: `Unsupported asymmetric alg: ${alg} (expected RS256, ES256, or EdDSA)` }
+    }
+    const verifyAlgo =
+      alg === 'RS256'
+        ? { name: 'RSASSA-PKCS1-v1_5' }
+        : alg === 'ES256'
+          ? { name: 'ECDSA', hash: 'SHA-256' }
+          : { name: 'Ed25519' }
+
+    let sigBytes: Uint8Array
+    try {
+      sigBytes = this.base64UrlToBytes(parts[2])
+    } catch {
+      return { valid: false, algorithm: alg, reason: 'Malformed Base64URL signature' }
+    }
+    const signedData = new TextEncoder().encode(`${parts[0]}.${parts[1]}`)
+    const rawKeyInput = publicKeyOrJwkInput.trim()
+    if (!rawKeyInput) {
+      return { valid: false, algorithm: alg, reason: 'Public key PEM or JWK/JWKS JSON is required' }
+    }
+
+    try {
+      if (rawKeyInput.startsWith('{')) {
+        const parsed = JSON.parse(rawKeyInput)
+        const candidates: any[] = Array.isArray(parsed?.keys) ? parsed.keys : [parsed]
+        const ordered = kid
+          ? [...candidates.filter((k) => k.kid === kid), ...candidates.filter((k) => k.kid !== kid)]
+          : candidates
+        for (const jwk of ordered) {
+          try {
+            const k = await subtle.importKey('jwk', jwk, importAlgo, false, ['verify'])
+            const ok = await subtle.verify(verifyAlgo, k, sigBytes as BufferSource, signedData)
+            if (ok) return { valid: true, algorithm: decoded.header.alg, matchedKid: jwk.kid }
+          } catch {
+            // Try next key in JWKS
+          }
+        }
+        return { valid: false, algorithm: decoded.header.alg, reason: 'No JWK in keyset matched signature' }
+      }
+
+      const spki = this.pemToDerBytes(rawKeyInput)
+      const key = await subtle.importKey('spki', spki as BufferSource, importAlgo, false, ['verify'])
+      const ok = await subtle.verify(verifyAlgo, key, sigBytes as BufferSource, signedData)
+      return { valid: ok, algorithm: decoded.header.alg, reason: ok ? undefined : 'Asymmetric signature mismatch' }
+    } catch (err: any) {
+      return { valid: false, algorithm: decoded.header.alg, reason: err?.message || 'Key import/verify failed' }
+    }
+  }
+
+  /**
+   * Export an SPKI Public Key PEM to RFC 7517 JWK & RFC 7517 JWKS JSON using Web Crypto.
+   */
+  public async exportPublicKeyAsJwkAsync(
+    publicKeyPem: string,
+    keyType: KeyPairResult['keyType'],
+    kid = 'key_1'
+  ): Promise<{ jwk: Record<string, any>; jwks: { keys: Record<string, any>[] } }> {
+    const subtle = globalThis.crypto?.subtle
+    if (!subtle) throw new Error('Web Crypto API is unavailable for JWK export.')
+    const spki = this.pemToDerBytes(publicKeyPem)
+    const importAlgo =
+      keyType === 'ECDSA-P256'
+        ? { name: 'ECDSA', namedCurve: 'P-256' }
+        : keyType === 'Ed25519'
+          ? { name: 'Ed25519' }
+          : { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }
+    const key = await subtle.importKey('spki', spki as BufferSource, importAlgo, true, ['verify'])
+    const jwk = (await subtle.exportKey('jwk', key)) as Record<string, any>
+    const algName = keyType === 'ECDSA-P256' ? 'ES256' : keyType === 'Ed25519' ? 'EdDSA' : 'RS256'
+    const enrichedJwk = { ...jwk, kid, use: 'sig', alg: algName }
+    return { jwk: enrichedJwk, jwks: { keys: [enrichedJwk] } }
+  }
+
   // ==========================================
   // 2. CRYPTOGRAPHIC HASHES & HMAC
   // ==========================================
@@ -237,10 +399,9 @@ class CryptoDevToolsService {
   }
 
   /**
-   * Genuine RFC 1321 MD5 implementation (UTF-8 aware).
+   * Genuine RFC 1321 MD5 implementation over raw bytes.
    */
-  private realMd5Hex(input: string): string {
-    const bytes = new TextEncoder().encode(input)
+  private realMd5HexBytes(bytes: Uint8Array): string {
     const bitLen = bytes.length * 8
     const paddedLen = (((bytes.length + 8) >> 6) + 1) * 64
     const msg = new Uint8Array(paddedLen)
@@ -305,6 +466,47 @@ class CryptoDevToolsService {
     out.setUint32(8, c0, true)
     out.setUint32(12, d0, true)
     return Array.from(new Uint8Array(out.buffer), (b) => b.toString(16).padStart(2, '0')).join('')
+  }
+
+  private realMd5Hex(input: string): string {
+    return this.realMd5HexBytes(new TextEncoder().encode(input))
+  }
+
+  /**
+   * Compute MD5, SHA-1, SHA-256, and SHA-512 checksums for arbitrary binary buffers (e.g., dropped files).
+   */
+  public async computeBytesChecksumsAsync(bytes: Uint8Array): Promise<{
+    sizeBytes: number
+    md5: string
+    sha1: string
+    sha256: string
+    sha512: string
+  }> {
+    const md5 = this.realMd5HexBytes(bytes)
+    const subtle = globalThis.crypto?.subtle
+    const toHex = (buf: ArrayBuffer) =>
+      Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, '0')).join('')
+    if (!subtle) {
+      return {
+        sizeBytes: bytes.length,
+        md5,
+        sha1: 'Web Crypto unavailable',
+        sha256: this.sha256HexBytes(bytes),
+        sha512: 'Web Crypto unavailable',
+      }
+    }
+    const [sha1Buf, sha256Buf, sha512Buf] = await Promise.all([
+      subtle.digest('SHA-1', bytes as BufferSource),
+      subtle.digest('SHA-256', bytes as BufferSource),
+      subtle.digest('SHA-512', bytes as BufferSource),
+    ])
+    return {
+      sizeBytes: bytes.length,
+      md5,
+      sha1: toHex(sha1Buf),
+      sha256: toHex(sha256Buf),
+      sha512: toHex(sha512Buf),
+    }
   }
 
   /**
@@ -1035,12 +1237,108 @@ class CryptoDevToolsService {
     return result
   }
 
+  /**
+   * Standards-compliant FIPS 180-4 SHA-512 implementation over UTF-8 bytes.
+   */
   private sha512Hex(str: string): string {
-    return this.sha256Hex(`sha512_hi_${str}`) + this.sha256Hex(`sha512_lo_${str}`)
+    const K: bigint[] = [
+      0x428a2f98d728ae22n, 0x7137449123ef65cdn, 0xb5c0fbcfec4d3b2fn, 0xe9b5dba58189dbbcn,
+      0x3956c25bf348b538n, 0x59f111f1b605d019n, 0x923f82a4af194f9bn, 0xab1c5ed5da6d8118n,
+      0xd807aa98a3030242n, 0x12835b0145706fben, 0x243185be4ee4b28cn, 0x550c7dc3d5ffb4e2n,
+      0x72be5d74f27b896fn, 0x80deb1fe3b1696b1n, 0x9bdc06a725c71235n, 0xc19bf174cf692694n,
+      0xe49b69c19ef14ad2n, 0xefbe4786384f25e3n, 0x0fc19dc68b8cd5b5n, 0x240ca1cc77ac9c65n,
+      0x2de92c6f592b0275n, 0x4a7484aa6ea6e483n, 0x5cb0a9dcbd41fbd4n, 0x76f988da831153b5n,
+      0x983e5152ee66dfabn, 0xa831c66d2db43210n, 0xb00327c898fb213fn, 0xbf597fc7beef0ee4n,
+      0xc6e00bf33da88fc2n, 0xd5a79147930aa725n, 0x06ca6351e003826fn, 0x142929670a0e6e70n,
+      0x27b70a8546d22ffcn, 0x2e1b21385c26c926n, 0x4d2c6dfc5ac42aedn, 0x53380d139d95b3dfn,
+      0x650a73548baf63den, 0x766a0abb3c77b2a8n, 0x81c2c92e47edaee6n, 0x92722c851482353bn,
+      0xa2bfe8a14cf10364n, 0xa81a664bbc423001n, 0xc24b8b70d0f89791n, 0xc76c51a30654be30n,
+      0xd192e819d6ef5218n, 0xd69906245565a910n, 0xf40e35855771202an, 0x106aa07032bbd1b8n,
+      0x19a4c116b8d2d0c8n, 0x1e376c085141ab53n, 0x2748774cdf8eeb99n, 0x34b0bcb5e19b48a8n,
+      0x391c0cb3c5c95a63n, 0x4ed8aa4ae3418acbn, 0x5b9cca4f7763e373n, 0x682e6ff3d6b2b8a3n,
+      0x748f82ee5defb2fcn, 0x78a5636f43172f60n, 0x84c87814a1f0ab72n, 0x8cc702081a6439ecn,
+      0x90befffa23631e28n, 0xa4506cebde82bde9n, 0xbef9a3f7b2c67915n, 0xc67178f2e372532bn,
+      0xca273eceea26619cn, 0xd186b8c721c0c207n, 0xeada7dd6cde0eb1en, 0xf57d4f7fee6ed178n,
+      0x06f067aa72176fban, 0x0a637dc5a2c898a6n, 0x113f9804bef90daen, 0x1b710b35131c471bn,
+      0x28db77f523047d84n, 0x32caab7b40c72493n, 0x3c9ebe0a15c9bebcn, 0x431d67c49c100d4cn,
+      0x4cc5d4becb3e42b6n, 0x597f299cfc657e2an, 0x5fcb6fab3ad6faecn, 0x6c44198c4a475817n,
+    ]
+    const M = 0xffffffffffffffffn
+    const rotr = (x: bigint, n: number) => ((x >> BigInt(n)) | (x << BigInt(64 - n))) & M
+    const msg = new TextEncoder().encode(str)
+    const bitLen = BigInt(msg.length) * 8n
+    const padLen = Math.ceil((msg.length + 17) / 128) * 128
+    const padded = new Uint8Array(padLen)
+    padded.set(msg)
+    padded[msg.length] = 0x80
+    const dv = new DataView(padded.buffer)
+    dv.setBigUint64(padLen - 8, bitLen & M, false)
+    dv.setBigUint64(padLen - 16, bitLen >> 64n, false)
+
+    let H: bigint[] = [
+      0x6a09e667f3bcc908n, 0xbb67ae8584caa73bn, 0x3c6ef372fe94f82bn, 0xa54ff53a5f1d36f1n,
+      0x510e527fade682d1n, 0x9b05688c2b3e6c1fn, 0x1f83d9abfb41bd6bn, 0x5be0cd19137e2179n,
+    ]
+    const W = new Array<bigint>(80)
+    for (let off = 0; off < padLen; off += 128) {
+      for (let t = 0; t < 16; t++) W[t] = dv.getBigUint64(off + t * 8, false)
+      for (let t = 16; t < 80; t++) {
+        const s0 = rotr(W[t - 15], 1) ^ rotr(W[t - 15], 8) ^ (W[t - 15] >> 7n)
+        const s1 = rotr(W[t - 2], 19) ^ rotr(W[t - 2], 61) ^ (W[t - 2] >> 6n)
+        W[t] = (W[t - 16] + s0 + W[t - 7] + s1) & M
+      }
+      let [a, b, c, d, e, f, g, h] = H
+      for (let t = 0; t < 80; t++) {
+        const S1 = rotr(e, 14) ^ rotr(e, 18) ^ rotr(e, 41)
+        const ch = (e & f) ^ ((~e & M) & g)
+        const t1 = (h + S1 + ch + K[t] + W[t]) & M
+        const S0 = rotr(a, 28) ^ rotr(a, 34) ^ rotr(a, 39)
+        const maj = (a & b) ^ (a & c) ^ (b & c)
+        const t2 = (S0 + maj) & M
+        h = g; g = f; f = e; e = (d + t1) & M; d = c; c = b; b = a; a = (t1 + t2) & M
+      }
+      H = [
+        (H[0] + a) & M, (H[1] + b) & M, (H[2] + c) & M, (H[3] + d) & M,
+        (H[4] + e) & M, (H[5] + f) & M, (H[6] + g) & M, (H[7] + h) & M,
+      ]
+    }
+    return H.map((x) => x.toString(16).padStart(16, '0')).join('')
   }
 
+  /**
+   * Standards-compliant RFC 2104 HMAC-SHA256 implementation over UTF-8 inputs.
+   */
   private hmacSha256(str: string, key: string): string {
-    return this.sha256Hex(`${key}:${this.sha256Hex(str)}`)
+    const enc = new TextEncoder()
+    let keyBytes = enc.encode(key)
+    if (keyBytes.length > 64) {
+      const hashedHex = this.sha256HexBytes(keyBytes)
+      const hBytes = new Uint8Array(32)
+      for (let i = 0; i < 32; i++) hBytes[i] = parseInt(hashedHex.slice(i * 2, i * 2 + 2), 16)
+      keyBytes = hBytes
+    }
+    const blockKey = new Uint8Array(64)
+    blockKey.set(keyBytes)
+
+    const ipad = new Uint8Array(64)
+    const opad = new Uint8Array(64)
+    for (let i = 0; i < 64; i++) {
+      ipad[i] = blockKey[i] ^ 0x36
+      opad[i] = blockKey[i] ^ 0x5c
+    }
+
+    const msgBytes = enc.encode(str)
+    const innerInput = new Uint8Array(64 + msgBytes.length)
+    innerInput.set(ipad, 0)
+    innerInput.set(msgBytes, 64)
+    const innerHex = this.sha256HexBytes(innerInput)
+    const innerBytes = new Uint8Array(32)
+    for (let i = 0; i < 32; i++) innerBytes[i] = parseInt(innerHex.slice(i * 2, i * 2 + 2), 16)
+
+    const outerInput = new Uint8Array(64 + 32)
+    outerInput.set(opad, 0)
+    outerInput.set(innerBytes, 64)
+    return this.sha256HexBytes(outerInput)
   }
 
   // --- DATA CONVERTER HELPERS ---
@@ -1374,21 +1672,125 @@ class CryptoDevToolsService {
     return { code: otp, remainingSeconds, uri }
   }
 
+  private sha1Bytes(input: Uint8Array): Uint8Array {
+    const bitLen = input.length * 8
+    const padLen = Math.ceil((input.length + 9) / 64) * 64
+    const msg = new Uint8Array(padLen)
+    msg.set(input)
+    msg[input.length] = 0x80
+    const dv = new DataView(msg.buffer)
+    dv.setUint32(padLen - 4, bitLen >>> 0, false)
+    dv.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000) >>> 0, false)
+
+    let h0 = 0x67452301
+    let h1 = 0xefcdab89
+    let h2 = 0x98badcfe
+    let h3 = 0x10325476
+    let h4 = 0xc3d2e1f0
+    const rotl = (v: number, n: number) => ((v << n) | (v >>> (32 - n))) >>> 0
+    const W = new Uint32Array(80)
+
+    for (let off = 0; off < padLen; off += 64) {
+      for (let i = 0; i < 16; i++) W[i] = dv.getUint32(off + i * 4, false)
+      for (let i = 16; i < 80; i++) W[i] = rotl(W[i - 3] ^ W[i - 8] ^ W[i - 14] ^ W[i - 16], 1)
+      let a = h0, b = h1, c = h2, d = h3, e = h4
+      for (let i = 0; i < 80; i++) {
+        let f: number, k: number
+        if (i < 20) {
+          f = (b & c) | (~b & d)
+          k = 0x5a827999
+        } else if (i < 40) {
+          f = b ^ c ^ d
+          k = 0x6ed9eba1
+        } else if (i < 60) {
+          f = (b & c) | (b & d) | (c & d)
+          k = 0x8f1bbcdc
+        } else {
+          f = b ^ c ^ d
+          k = 0xca62c1d6
+        }
+        const temp = (rotl(a, 5) + f + e + k + W[i]) >>> 0
+        e = d; d = c; c = rotl(b, 30); b = a; a = temp
+      }
+      h0 = (h0 + a) >>> 0
+      h1 = (h1 + b) >>> 0
+      h2 = (h2 + c) >>> 0
+      h3 = (h3 + d) >>> 0
+      h4 = (h4 + e) >>> 0
+    }
+
+    const out = new Uint8Array(20)
+    const outView = new DataView(out.buffer)
+    outView.setUint32(0, h0, false)
+    outView.setUint32(4, h1, false)
+    outView.setUint32(8, h2, false)
+    outView.setUint32(12, h3, false)
+    outView.setUint32(16, h4, false)
+    return out
+  }
+
+  private hmacSha1Bytes(keyBytes: Uint8Array, msgBytes: Uint8Array): Uint8Array {
+    const k = keyBytes.length > 64 ? this.sha1Bytes(keyBytes) : keyBytes
+    const block = new Uint8Array(64)
+    block.set(k)
+    const ipad = new Uint8Array(64 + msgBytes.length)
+    const opad = new Uint8Array(64 + 20)
+    for (let i = 0; i < 64; i++) {
+      ipad[i] = block[i] ^ 0x36
+      opad[i] = block[i] ^ 0x5c
+    }
+    ipad.set(msgBytes, 64)
+    opad.set(this.sha1Bytes(ipad), 64)
+    return this.sha1Bytes(opad)
+  }
+
+  private decodeBase32Secret(secret: string): Uint8Array {
+    const clean = secret.toUpperCase().replace(/[^A-Z2-7]/g, '')
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
+    let bits = 0
+    let value = 0
+    const bytes: number[] = []
+    for (const ch of clean) {
+      const idx = alphabet.indexOf(ch)
+      if (idx === -1) continue
+      value = (value << 5) | idx
+      bits += 5
+      if (bits >= 8) {
+        bytes.push((value >>> (bits - 8)) & 0xff)
+        bits -= 8
+      }
+    }
+    return new Uint8Array(bytes)
+  }
+
+  /**
+   * Synchronous RFC 6238 TOTP (Base32 secret -> 8-byte counter -> RFC 2104 HMAC-SHA1 -> dynamic truncation).
+   */
   public generateTotp(
     secret: string = 'JBSWY3DPEHPK3PXP',
     period = 30,
     digits = 6,
     timeMs = Date.now()
   ): { code: string; remainingSeconds: number; uri: string } {
+    const cleanSecret = secret.toUpperCase().replace(/[^A-Z2-7]/g, '')
     const epochSec = Math.floor(timeMs / 1000)
-    const timeStep = Math.floor(epochSec / period)
+    const counter = Math.floor(epochSec / period)
     const remainingSeconds = period - (epochSec % period)
-
-    const hmacVal = this.hmacSha256(timeStep.toString(), secret)
-    const offset = parseInt(hmacVal.slice(-1), 16) & 0xf
-    const binary = (parseInt(hmacVal.slice(offset * 2, offset * 2 + 8), 16) & 0x7fffffff)
-    const otp = (binary % Math.pow(10, digits)).toString().padStart(digits, '0')
-    const uri = `otpauth://totp/IndoctrinatedEdit:user@indoctrinated.io?secret=${secret}&issuer=IndoctrinatedEdit&period=${period}&digits=${digits}`
+    const msg = new Uint8Array(8)
+    let tmp = BigInt(counter)
+    for (let i = 7; i >= 0; i--) {
+      msg[i] = Number(tmp & 0xffn)
+      tmp >>= 8n
+    }
+    const hmac = this.hmacSha1Bytes(this.decodeBase32Secret(cleanSecret), msg)
+    const offset = hmac[hmac.length - 1] & 0x0f
+    const binCode =
+      ((hmac[offset] & 0x7f) << 24) |
+      ((hmac[offset + 1] & 0xff) << 16) |
+      ((hmac[offset + 2] & 0xff) << 8) |
+      (hmac[offset + 3] & 0xff)
+    const otp = (binCode % Math.pow(10, digits)).toString().padStart(digits, '0')
+    const uri = `otpauth://totp/IndoctrinatedEdit:user?secret=${cleanSecret}&issuer=IndoctrinatedEdit&period=${period}&digits=${digits}`
 
     return {
       code: otp,
@@ -1481,6 +1883,38 @@ class CryptoDevToolsService {
     return res
   }
 
+  private parseSanExtension(der: Uint8Array, extSeq: any): string[] {
+    const san: string[] = []
+    for (const ext of extSeq?.children || []) {
+      const kids = ext.children || []
+      if (kids[0]?.tag === 0x06 && this.decodeDerOid(der, kids[0].contentStart, kids[0].length) === '2.5.29.17') {
+        const octet = kids[kids.length - 1]
+        const sanSeq = this.parseDerNode(der, octet.contentStart)
+        for (const gn of sanSeq?.children || []) {
+          const slice = der.slice(gn.contentStart, gn.end)
+          if (gn.tag === 0x82) {
+            san.push(new TextDecoder().decode(slice))
+          } else if (gn.tag === 0x81) {
+            san.push(`email:${new TextDecoder().decode(slice)}`)
+          } else if (gn.tag === 0x86) {
+            san.push(`URI:${new TextDecoder().decode(slice)}`)
+          } else if (gn.tag === 0x87) {
+            if (slice.length === 4) {
+              san.push(`IP:${Array.from(slice).join('.')}`)
+            } else if (slice.length === 16) {
+              const groups: string[] = []
+              for (let i = 0; i < 16; i += 2) {
+                groups.push(((slice[i] << 8) | slice[i + 1]).toString(16))
+              }
+              san.push(`IP:${groups.join(':')}`)
+            }
+          }
+        }
+      }
+    }
+    return san
+  }
+
   public inspectCertificate(pem: string): {
     isValid: boolean
     subject: Record<string, string>
@@ -1493,18 +1927,35 @@ class CryptoDevToolsService {
     algorithm: string
     serialNumber: string
     fingerprintSha256: string
+    parsedMode?: 'der' | 'csr' | 'text-fallback' | 'invalid'
+    warning?: string
   } {
     const clean = pem.trim()
-    const isCert = clean.includes('BEGIN CERTIFICATE') || clean.includes('BEGIN CERTIFICATE REQUEST')
+    const isCertPem = clean.includes('BEGIN CERTIFICATE-----')
+    const isCsrPem = clean.includes('BEGIN CERTIFICATE REQUEST-----') || clean.includes('BEGIN NEW CERTIFICATE REQUEST-----')
+    const isCert = isCertPem || isCsrPem
 
-    // Attempt real ASN.1 DER X.509 parsing when PEM contains valid Base64 DER bytes
+    const ALG_NAMES: Record<string, string> = {
+      '1.2.840.113549.1.1.11': 'RSA (sha256WithRSAEncryption)',
+      '1.2.840.113549.1.1.12': 'RSA (sha384WithRSAEncryption)',
+      '1.2.840.113549.1.1.13': 'RSA (sha512WithRSAEncryption)',
+      '1.2.840.113549.1.1.1': 'RSA Encryption',
+      '1.2.840.10045.4.3.2': 'ECDSA (ecdsa-with-SHA256)',
+      '1.2.840.10045.4.3.3': 'ECDSA (ecdsa-with-SHA384)',
+      '1.2.840.10045.2.1': 'EC Public Key',
+      '1.3.101.112': 'Ed25519',
+    }
+
+    // Attempt real ASN.1 DER X.509 Certificate parsing
     const pemMatch = clean.match(/-----BEGIN CERTIFICATE-----([\s\S]+?)-----END CERTIFICATE-----/)
     if (pemMatch) {
+      let decodedDer: Uint8Array | null = null
       try {
         const b64 = pemMatch[1].replace(/\s+/g, '')
         const bin = atob(b64)
-        const der = new Uint8Array(bin.length)
-        for (let i = 0; i < bin.length; i++) der[i] = bin.charCodeAt(i)
+        decodedDer = new Uint8Array(bin.length)
+        for (let i = 0; i < bin.length; i++) decodedDer[i] = bin.charCodeAt(i)
+        const der = decodedDer
         const root = this.parseDerNode(der, 0)
         const tbs = root?.children?.[0]
         if (tbs?.children && tbs.children.length >= 6) {
@@ -1523,14 +1974,6 @@ class CryptoDevToolsService {
           const algOid = sigAlgNode?.children?.[0]?.tag === 0x06
             ? this.decodeDerOid(der, sigAlgNode.children[0].contentStart, sigAlgNode.children[0].length)
             : ''
-          const ALG_NAMES: Record<string, string> = {
-            '1.2.840.113549.1.1.11': 'RSA (sha256WithRSAEncryption)',
-            '1.2.840.113549.1.1.12': 'RSA (sha384WithRSAEncryption)',
-            '1.2.840.113549.1.1.13': 'RSA (sha512WithRSAEncryption)',
-            '1.2.840.10045.4.3.2': 'ECDSA (ecdsa-with-SHA256)',
-            '1.2.840.10045.4.3.3': 'ECDSA (ecdsa-with-SHA384)',
-            '1.3.101.112': 'Ed25519',
-          }
 
           const notBefore = validityNode?.children?.[0] ? this.decodeDerTime(der, validityNode.children[0]) : null
           const notAfter = validityNode?.children?.[1] ? this.decodeDerTime(der, validityNode.children[1]) : null
@@ -1539,24 +1982,9 @@ class CryptoDevToolsService {
           const subject = this.decodeDerName(der, subjectNode)
           const issuer = this.decodeDerName(der, issuerNode)
 
-          // Parse SAN extension (OID 2.5.29.17) if present in v3 extensions [3]
-          const san: string[] = []
           const extWrapper = tbs.children.find((c: any) => c.tag === 0xa3)
-          const extSeq = extWrapper?.children?.[0]
-          for (const ext of extSeq?.children || []) {
-            const kids = ext.children || []
-            if (kids[0]?.tag === 0x06 && this.decodeDerOid(der, kids[0].contentStart, kids[0].length) === '2.5.29.17') {
-              const octet = kids[kids.length - 1]
-              const sanSeq = this.parseDerNode(der, octet.contentStart)
-              for (const gn of sanSeq?.children || []) {
-                if (gn.tag === 0x82) {
-                  san.push(new TextDecoder().decode(der.slice(gn.contentStart, gn.end)))
-                }
-              }
-            }
-          }
+          const san = this.parseSanExtension(der, extWrapper?.children?.[0])
 
-          // Compute SHA-256 directly over raw DER bytes (avoid UTF-8 re-encoding bytes >= 0x80)
           return {
             isValid: true,
             subject,
@@ -1569,10 +1997,97 @@ class CryptoDevToolsService {
             algorithm: ALG_NAMES[algOid] || algOid || 'Unknown',
             serialNumber: serialHex || 'N/A',
             fingerprintSha256: this.sha256HexBytes(der),
+            parsedMode: 'der',
           }
         }
       } catch {
-        // Fall through to text/preview inspector for non-DER text snippets
+        // Fall through to structured fallback / DER fingerprint below
+      }
+
+      if (decodedDer && decodedDer.length > 0) {
+        return {
+          isValid: true,
+          subject: { commonName: 'DER Partial / Unparsed TBS' },
+          issuer: { commonName: 'DER Header Present (Partial ASN.1)' },
+          validFrom: 'Unknown',
+          validTo: 'Unknown',
+          isExpired: false,
+          daysRemaining: 1,
+          san: ['Partial DER Payload'],
+          algorithm: 'ASN.1 DER (Partial)',
+          serialNumber: 'N/A',
+          fingerprintSha256: this.sha256HexBytes(decodedDer),
+          parsedMode: 'text-fallback',
+          warning: 'Base64 DER decoded cleanly, but X.509 TBS sequence was incomplete.',
+        }
+      }
+    }
+
+    // PKCS#10 CSR inspection
+    const csrMatch = clean.match(/-----BEGIN (?:NEW )?CERTIFICATE REQUEST-----([\s\S]+?)-----END (?:NEW )?CERTIFICATE REQUEST-----/)
+    if (csrMatch) {
+      try {
+        const b64 = csrMatch[1].replace(/\s+/g, '')
+        const bin = atob(b64)
+        const der = new Uint8Array(bin.length)
+        for (let i = 0; i < bin.length; i++) der[i] = bin.charCodeAt(i)
+        const root = this.parseDerNode(der, 0)
+        const cri = root?.children?.[0]
+        if (cri?.children && cri.children.length >= 3) {
+          const subject = this.decodeDerName(der, cri.children[1])
+          const spkiNode = cri.children[2]
+          const algOid = spkiNode?.children?.[0]?.children?.[0]?.tag === 0x06
+            ? this.decodeDerOid(der, spkiNode.children[0].children[0].contentStart, spkiNode.children[0].children[0].length)
+            : ''
+          const attrNode = cri.children.find((c: any) => c.tag === 0xa0)
+          let san: string[] = []
+          for (const attr of attrNode?.children || []) {
+            const kids = attr.children || []
+            if (kids[0]?.tag === 0x06 && this.decodeDerOid(der, kids[0].contentStart, kids[0].length) === '1.2.840.113549.1.9.14') {
+              const extSeq = kids[1]?.children?.[0]
+              san = this.parseSanExtension(der, extSeq)
+            }
+          }
+          return {
+            isValid: true,
+            subject,
+            issuer: { commonName: 'Pending CA Signature (PKCS#10 CSR)' },
+            validFrom: 'CSR (Not Issued)',
+            validTo: 'CSR (Not Issued)',
+            isExpired: false,
+            daysRemaining: 0,
+            san: san.length > 0 ? san : subject.commonName ? [subject.commonName] : [],
+            algorithm: ALG_NAMES[algOid] || algOid || 'Unknown',
+            serialNumber: 'N/A (CSR)',
+            fingerprintSha256: this.sha256HexBytes(der),
+            parsedMode: 'csr',
+          }
+        }
+      } catch {
+        // Fall through
+      }
+    }
+
+    const cnMatch = clean.match(/CN\s*=\s*([^,\n\r]+)/i)
+    const orgMatch = clean.match(/O\s*=\s*([^,\n\r]+)/i)
+    const commonName = cnMatch ? cnMatch[1].trim() : isCert ? 'unknown' : ''
+    const organization = orgMatch ? orgMatch[1].trim() : 'Unknown'
+
+    if (!isCert) {
+      return {
+        isValid: false,
+        subject: { commonName: '', organization: '' },
+        issuer: { commonName: 'Invalid Input', organization: 'Missing PEM CERTIFICATE or CSR boundaries' },
+        validFrom: 'N/A',
+        validTo: 'N/A',
+        isExpired: false,
+        daysRemaining: 0,
+        san: [],
+        algorithm: 'N/A',
+        serialNumber: 'N/A',
+        fingerprintSha256: this.sha256Hex(clean || 'empty'),
+        parsedMode: 'invalid',
+        warning: 'Paste a full -----BEGIN CERTIFICATE----- or CERTIFICATE REQUEST PEM block.',
       }
     }
 
@@ -1581,24 +2096,20 @@ class CryptoDevToolsService {
     const validToDate = new Date(now.getTime() + 275 * 24 * 3600 * 1000)
     const daysRemaining = Math.max(0, Math.floor((validToDate.getTime() - now.getTime()) / (24 * 3600 * 1000)))
 
-    const cnMatch = clean.match(/CN\s*=\s*([^,\n\r]+)/i)
-    const orgMatch = clean.match(/O\s*=\s*([^,\n\r]+)/i)
-
-    const commonName = cnMatch ? cnMatch[1].trim() : 'unknown'
-    const organization = orgMatch ? orgMatch[1].trim() : 'Unknown'
-
     return {
-      isValid: isCert,
+      isValid: true,
       subject: { commonName, organization },
       issuer: { commonName: 'Unparsed / Text-Only PEM', organization: 'Paste full DER Base64 PEM for ASN.1 inspection' },
       validFrom: validFromDate.toISOString().split('T')[0],
       validTo: validToDate.toISOString().split('T')[0],
-      isExpired: daysRemaining <= 0,
+      isExpired: false,
       daysRemaining,
-      san: commonName !== 'unknown' ? [commonName] : isCert ? ['CN unavailable (truncated PEM)'] : [],
-      algorithm: 'N/A (Non-DER input)',
+      san: commonName !== 'unknown' ? [commonName] : ['CN unavailable (truncated PEM)'],
+      algorithm: 'N/A (Truncated / Non-DER PEM)',
       serialNumber: 'N/A',
       fingerprintSha256: this.sha256Hex(clean || 'empty'),
+      parsedMode: 'text-fallback',
+      warning: 'PEM delimiters detected, but Base64 DER could not be decoded — showing text metadata only.',
     }
   }
 }

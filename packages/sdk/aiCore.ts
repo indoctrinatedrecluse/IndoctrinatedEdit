@@ -23,7 +23,11 @@ import { AiProvider, AiStreamChunk, AiToolCall, AiToolCategory, AiChatMode } fro
 export interface AiRequestOptions {
   provider: AiProvider
   model: string
-  messages: Array<{ role: 'user' | 'assistant' | 'system'; content: string }>
+  messages: Array<{
+    role: 'user' | 'assistant' | 'system'
+    content: string
+    images?: Array<{ dataUrl: string; mimeType: string }>
+  }>
   apiKey?: string
   endpoint?: string
   mode?: AiChatMode
@@ -119,18 +123,33 @@ export function getActiveToolsForMode(
  * 3. Runs Vercel AI SDK's `pruneMessages` to remove stale reasoning & empty artifacts.
  */
 export function normalizeMessagesForProvider(
-  messages: Array<{ role: 'user' | 'assistant' | 'system'; content: string }>
-): Array<{ role: 'user' | 'assistant'; content: string }> {
-  const merged: Array<{ role: 'user' | 'assistant'; content: string }> = []
+  messages: Array<{
+    role: 'user' | 'assistant' | 'system'
+    content: string
+    images?: Array<{ dataUrl: string; mimeType: string }>
+  }>
+): Array<{ role: 'user' | 'assistant'; content: any }> {
+  const merged: Array<{ role: 'user' | 'assistant'; content: any }> = []
 
   for (const m of messages) {
     if (m.role === 'system') continue
     const text = (m.content || '').trim()
-    if (!text) continue
+    const imgs = m.images || []
+    if (!text && imgs.length === 0) continue
 
     const role = m.role as 'user' | 'assistant'
+    if (role === 'user' && imgs.length > 0) {
+      const parts: any[] = []
+      if (text) parts.push({ type: 'text', text })
+      for (const img of imgs) {
+        parts.push({ type: 'image', image: img.dataUrl, mediaType: img.mimeType })
+      }
+      merged.push({ role, content: parts })
+      continue
+    }
+
     const last = merged[merged.length - 1]
-    if (last && last.role === role) {
+    if (last && last.role === role && typeof last.content === 'string') {
       last.content = `${last.content}\n\n${text}`
     } else {
       merged.push({ role, content: text })
@@ -141,7 +160,7 @@ export function normalizeMessagesForProvider(
     messages: merged,
     reasoning: 'before-last-message',
     emptyMessages: 'remove',
-  }) as Array<{ role: 'user' | 'assistant'; content: string }>
+  }) as Array<{ role: 'user' | 'assistant'; content: any }>
 }
 
 /**

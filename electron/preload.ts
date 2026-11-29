@@ -206,21 +206,61 @@ export interface ElectronInfraAPI {
   dbSaveSqlite: (dbId: string, targetPath?: string) => Promise<{ ok: boolean; canceled?: boolean; filePath?: string; error?: string }>
   dbCloseSqlite: (dbId: string) => Promise<boolean>
   dbExecCli: (options: { dialect: 'postgres' | 'mysql' | 'duckdb' | 'sqlite'; connectionString: string; sql: string; timeoutMs?: number }) => Promise<{ ok: boolean; stdout: string; stderr: string; executionTimeMs: number; error?: string }>
-  grpcInspectProto: (protoPath: string) => Promise<{ ok: boolean; services: Array<{ name: string; methods: string[] }>; error?: string }>
-  grpcInvoke: (options: { protoPath: string; address: string; serviceName: string; methodName: string; payload: Record<string, any>; metadata?: Record<string, string>; useTls?: boolean; timeoutMs?: number }) => Promise<{ ok: boolean; response?: any; latencyMs: number; error?: string }>
+  grpcInspectProto: (protoPath: string) => Promise<{
+    ok: boolean
+    services: Array<{
+      name: string
+      methods: string[]
+    }>
+    serviceMethodDetails?: Record<string, Array<{
+      name: string
+      requestStream: boolean
+      responseStream: boolean
+      samplePayload: Record<string, any>
+    }>>
+    error?: string
+  }>
+  grpcInvoke: (options: { protoPath: string; address: string; serviceName: string; methodName: string; payload: Record<string, any>; metadata?: Record<string, string>; useTls?: boolean; timeoutMs?: number }) => Promise<{ ok: boolean; response?: any; streamedCount?: number; latencyMs: number; error?: string }>
   smtpSend: (options: { host: string; port: number; security: 'starttls' | 'ssl' | 'none'; username?: string; password?: string; from: string; to: string; subject: string; body: string; timeoutMs?: number }) => Promise<{ ok: boolean; transcript: Array<{ type: 'info' | 'client' | 'server'; text: string }>; error?: string }>
   wsConnect: (options: { id: string; url: string; headers?: Record<string, string>; protocols?: string | string[] }) => Promise<{ ok: boolean; error?: string }>
-  wsSend: (id: string, payload: string) => Promise<boolean>
+  wsSend: (id: string, payload: string, isBinaryHex?: boolean) => Promise<boolean>
   wsPing: (id: string) => Promise<boolean>
   wsDisconnect: (id: string) => Promise<boolean>
   onWsEvent: (cb: (ev: any) => void) => () => void
+  wsServerStart: (options: { port?: number; echoMode?: boolean; autoReply?: string }) => Promise<{ running: boolean; port: number; clients: number; error?: string }>
+  wsServerStop: () => Promise<boolean>
+  wsServerBroadcast: (msg: string) => Promise<{ sent: number }>
+  wsServerStatus: () => Promise<{ running: boolean; port: number; clients: number }>
+  onWsServerEvent: (cb: (ev: any) => void) => () => void
   sseConnect: (options: { id: string; url: string; headers?: Record<string, string> }) => Promise<{ ok: boolean; status?: number; error?: string }>
   sseDisconnect: (id: string) => Promise<boolean>
   onSseEvent: (cb: (ev: any) => void) => () => void
-  tcpConnect: (options: { id: string; host: string; port: number; useTls?: boolean }) => Promise<{ ok: boolean; error?: string }>
+  tcpConnect: (options: { id: string; host: string; port: number; useTls?: boolean }) => Promise<{ ok: boolean; error?: string; tlsInfo?: Record<string, any> }>
   tcpSend: (id: string, data: string) => Promise<boolean>
   tcpDisconnect: (id: string) => Promise<boolean>
   onTcpEvent: (cb: (ev: any) => void) => () => void
+  sftpMkdir: (spec: { host: string; port?: number; username: string; keyPath?: string; remoteDir: string }) => Promise<{ ok: boolean; error?: string }>
+  sftpRename: (spec: { host: string; port?: number; username: string; keyPath?: string; fromPath: string; toPath: string }) => Promise<{ ok: boolean; error?: string }>
+  sshReadConfig: () => Promise<{ ok: boolean; entries: Array<{ alias: string; hostName: string; port: number; user: string; identityFile?: string }>; error?: string }>
+  sshReadKnownHosts: () => Promise<{ ok: boolean; entries: Array<{ host: string; keyType: string; preview: string }>; error?: string }>
+  sshRemoveKnownHost: (host: string) => Promise<{ ok: boolean; error?: string }>
+  tunnelStart: (spec: { id: string; type: 'L' | 'R' | 'D'; localPort: number; remoteHost?: string; remotePort?: number; sshHost: string; sshPort?: number; username: string; keyPath?: string }) => Promise<{ ok: boolean; error?: string }>
+  tunnelStop: (id: string) => Promise<boolean>
+  tunnelList: () => Promise<Array<any>>
+  onTunnelEvent: (cb: (ev: any) => void) => () => void
+  ftpDownloadBinary: (spec: { host: string; port?: number; username: string; password?: string; remoteFile: string; localPath: string }) => Promise<{ ok: boolean; bytes?: number; error?: string }>
+  ftpUploadBinary: (spec: { host: string; port?: number; username: string; password?: string; localPath: string; remoteFile: string }) => Promise<{ ok: boolean; error?: string }>
+  ptySpawn: (options: { id: string; tool: 'ssh' | 'docker' | 'kubectl'; args: string[]; cols?: number; rows?: number; cwd?: string }) => Promise<{ ok: boolean; ptyMode: boolean; error?: string }>
+  ptyWrite: (id: string, data: string) => Promise<boolean>
+  ptyResize: (id: string, cols: number, rows: number) => Promise<boolean>
+  ptyKill: (id: string) => Promise<boolean>
+  onPtyEvent: (cb: (ev: any) => void) => () => void
+  streamStart: (options: { id: string; tool: 'docker' | 'kubectl'; args: string[]; cwd?: string }) => Promise<{ ok: boolean; error?: string }>
+  streamStop: (id: string) => Promise<boolean>
+  onStreamEvent: (cb: (ev: any) => void) => () => void
+  tlsInspect: (options: { host: string; port?: number; servername?: string }) => Promise<{ ok: boolean; info?: Record<string, any>; error?: string }>
+  kdfHash: (options: { algorithm: 'scrypt' | 'pbkdf2'; password: string; salt?: string; keylen?: number; iterations?: number }) => Promise<{ ok: boolean; hashHex?: string; salt?: string; formatted?: string; error?: string }>
+  fileChecksum: (filePath: string) => Promise<{ ok: boolean; sizeBytes?: number; md5?: string; sha1?: string; sha256?: string; sha512?: string; error?: string }>
 }
 
 export interface ElectronAiAPI {
@@ -252,7 +292,8 @@ export interface ElectronAiAPI {
 
 export interface ElectronAntigravityAPI {
   detectCli: (command?: string) => Promise<AcpBinaryDetection>
-  installCli: () => Promise<AcpInstallResult>
+  installCli: (command?: string) => Promise<AcpInstallResult>
+  selectExecutable: () => Promise<string | null>
   launchCliLogin: (command?: string) => Promise<boolean>
   connect: (options?: { command?: string; args?: string[]; cwd?: string; mcpServers?: AcpMcpServerSpec[] }) => Promise<AcpStatusInfo>
   disconnect: () => Promise<boolean>
@@ -634,13 +675,22 @@ const api: ElectronAPI = {
     grpcInvoke: (options) => ipcRenderer.invoke('infra:grpcInvoke', options),
     smtpSend: (options) => ipcRenderer.invoke('infra:smtpSend', options),
     wsConnect: (options) => ipcRenderer.invoke('infra:wsConnect', options),
-    wsSend: (id, payload) => ipcRenderer.invoke('infra:wsSend', id, payload),
+    wsSend: (id, payload, isBinaryHex) => ipcRenderer.invoke('infra:wsSend', id, payload, isBinaryHex),
     wsPing: (id) => ipcRenderer.invoke('infra:wsPing', id),
     wsDisconnect: (id) => ipcRenderer.invoke('infra:wsDisconnect', id),
     onWsEvent: (cb) => {
       const handler = (_: unknown, ev: any) => cb(ev)
       ipcRenderer.on('infra:wsEvent', handler)
       return () => ipcRenderer.removeListener('infra:wsEvent', handler)
+    },
+    wsServerStart: (options) => ipcRenderer.invoke('infra:wsServerStart', options),
+    wsServerStop: () => ipcRenderer.invoke('infra:wsServerStop'),
+    wsServerBroadcast: (msg) => ipcRenderer.invoke('infra:wsServerBroadcast', msg),
+    wsServerStatus: () => ipcRenderer.invoke('infra:wsServerStatus'),
+    onWsServerEvent: (cb) => {
+      const handler = (_: unknown, ev: any) => cb(ev)
+      ipcRenderer.on('infra:wsServerEvent', handler)
+      return () => ipcRenderer.removeListener('infra:wsServerEvent', handler)
     },
     sseConnect: (options) => ipcRenderer.invoke('infra:sseConnect', options),
     sseDisconnect: (id) => ipcRenderer.invoke('infra:sseDisconnect', id),
@@ -657,6 +707,40 @@ const api: ElectronAPI = {
       ipcRenderer.on('infra:tcpEvent', handler)
       return () => ipcRenderer.removeListener('infra:tcpEvent', handler)
     },
+    sftpMkdir: (spec) => ipcRenderer.invoke('infra:sftpMkdir', spec),
+    sftpRename: (spec) => ipcRenderer.invoke('infra:sftpRename', spec),
+    sshReadConfig: () => ipcRenderer.invoke('infra:sshReadConfig'),
+    sshReadKnownHosts: () => ipcRenderer.invoke('infra:sshReadKnownHosts'),
+    sshRemoveKnownHost: (host) => ipcRenderer.invoke('infra:sshRemoveKnownHost', host),
+    tunnelStart: (spec) => ipcRenderer.invoke('infra:tunnelStart', spec),
+    tunnelStop: (id) => ipcRenderer.invoke('infra:tunnelStop', id),
+    tunnelList: () => ipcRenderer.invoke('infra:tunnelList'),
+    onTunnelEvent: (cb) => {
+      const handler = (_: unknown, ev: any) => cb(ev)
+      ipcRenderer.on('infra:tunnelEvent', handler)
+      return () => ipcRenderer.removeListener('infra:tunnelEvent', handler)
+    },
+    ftpDownloadBinary: (spec) => ipcRenderer.invoke('infra:ftpDownloadBinary', spec),
+    ftpUploadBinary: (spec) => ipcRenderer.invoke('infra:ftpUploadBinary', spec),
+    ptySpawn: (options) => ipcRenderer.invoke('infra:ptySpawn', options),
+    ptyWrite: (id, data) => ipcRenderer.invoke('infra:ptyWrite', id, data),
+    ptyResize: (id, cols, rows) => ipcRenderer.invoke('infra:ptyResize', id, cols, rows),
+    ptyKill: (id) => ipcRenderer.invoke('infra:ptyKill', id),
+    onPtyEvent: (cb) => {
+      const handler = (_: unknown, ev: any) => cb(ev)
+      ipcRenderer.on('infra:ptyEvent', handler)
+      return () => ipcRenderer.removeListener('infra:ptyEvent', handler)
+    },
+    streamStart: (options) => ipcRenderer.invoke('infra:streamStart', options),
+    streamStop: (id) => ipcRenderer.invoke('infra:streamStop', id),
+    onStreamEvent: (cb) => {
+      const handler = (_: unknown, ev: any) => cb(ev)
+      ipcRenderer.on('infra:streamEvent', handler)
+      return () => ipcRenderer.removeListener('infra:streamEvent', handler)
+    },
+    tlsInspect: (options) => ipcRenderer.invoke('infra:tlsInspect', options),
+    kdfHash: (options) => ipcRenderer.invoke('infra:kdfHash', options),
+    fileChecksum: (filePath) => ipcRenderer.invoke('infra:fileChecksum', filePath),
   },
 
   ai: {
@@ -676,7 +760,8 @@ const api: ElectronAPI = {
 
   antigravity: {
     detectCli: (command) => ipcRenderer.invoke('antigravity:detectCli', command),
-    installCli: () => ipcRenderer.invoke('antigravity:installCli'),
+    installCli: (command) => ipcRenderer.invoke('antigravity:installCli', command),
+    selectExecutable: () => ipcRenderer.invoke('antigravity:selectExecutable'),
     launchCliLogin: (command) => ipcRenderer.invoke('antigravity:launchCliLogin', command),
     connect: (options) => ipcRenderer.invoke('antigravity:connect', options),
     disconnect: () => ipcRenderer.invoke('antigravity:disconnect'),

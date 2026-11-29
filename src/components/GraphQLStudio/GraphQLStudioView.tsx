@@ -48,7 +48,18 @@ export const GraphQLStudioView: React.FC = () => {
 
   // Real gRPC Client State (wired to Electron @grpc/grpc-js + @grpc/proto-loader)
   const [protoPath, setProtoPath] = useState<string>('')
-  const [grpcServices, setGrpcServices] = useState<Array<{ name: string; methods: string[] }>>([])
+  const [grpcServices, setGrpcServices] = useState<
+    Array<{
+      name: string
+      methods: string[]
+      methodDetails?: Array<{
+        name: string
+        requestStream: boolean
+        responseStream: boolean
+        samplePayload: Record<string, any>
+      }>
+    }>
+  >([])
   const [selectedService, setSelectedService] = useState<string>('')
   const [selectedMethod, setSelectedMethod] = useState<string>('')
   const [grpcAddress, setGrpcAddress] = useState<string>('127.0.0.1:50051')
@@ -58,6 +69,16 @@ export const GraphQLStudioView: React.FC = () => {
   const [grpcResponse, setGrpcResponse] = useState<string>('')
   const [grpcLatency, setGrpcLatency] = useState<number | null>(null)
   const [isGrpcRunning, setIsGrpcRunning] = useState<boolean>(false)
+  const [operationName, setOperationName] = useState<string>('')
+
+  const detectedOperations = useMemo(() => {
+    return graphQLStudioService.extractOperationNames(queryCode)
+  }, [queryCode])
+
+  const selectedMethodMeta = useMemo(() => {
+    const svc = grpcServices.find((s) => s.name === selectedService)
+    return svc?.methodDetails?.find((m) => m.name === selectedMethod)
+  }, [grpcServices, selectedService, selectedMethod])
 
   const filteredTypes = useMemo(() => {
     if (!schemaFilter.trim()) return schemaDoc.types
@@ -89,8 +110,23 @@ export const GraphQLStudioView: React.FC = () => {
     if (!parsedHeaders) return
     setIsExecuting(true)
     try {
-      const res = await graphQLStudioService.executeQuery(endpointUrl, queryCode, variablesJson, parsedHeaders)
+      const effectiveOp =
+        operationName && detectedOperations.includes(operationName) ? operationName : undefined
+      const res = await graphQLStudioService.executeQuery(
+        endpointUrl,
+        queryCode,
+        variablesJson,
+        parsedHeaders,
+        effectiveOp
+      )
       setExecResult(res)
+    } catch (err: any) {
+      setExecResult({
+        statusCode: 0,
+        durationMs: 0,
+        sizeBytes: 0,
+        errors: [{ message: err?.message || 'Unexpected GraphQL execution error' }],
+      })
     } finally {
       setIsExecuting(false)
     }
@@ -109,16 +145,22 @@ export const GraphQLStudioView: React.FC = () => {
       } else {
         setSchemaStatus(`Introspection failed: endpoint unreachable or introspection disabled`)
       }
+    } catch (err: any) {
+      setSchemaStatus(`Introspection failed: ${err?.message || 'Unexpected error'}`)
     } finally {
       setIsIntrospecting(false)
     }
   }
 
   const handlePickProto = async () => {
-    const picked = await window.electronAPI?.openFileDialog?.()
-    if (!picked?.path) return
-    setProtoPath(picked.path)
-    await handleInspectProto(picked.path)
+    try {
+      const picked = await window.electronAPI?.openFileDialog?.()
+      if (!picked?.path) return
+      setProtoPath(picked.path)
+      await handleInspectProto(picked.path)
+    } catch (err: any) {
+      setGrpcResponse(`// File picker failed: ${err?.message || String(err)}`)
+    }
   }
 
   const handleInspectProto = async (targetPath = protoPath) => {
@@ -127,14 +169,21 @@ export const GraphQLStudioView: React.FC = () => {
     try {
       const res = await graphQLStudioService.inspectGrpcProto(targetPath.trim())
       if (res.ok && res.services.length > 0) {
-        setGrpcServices(res.services)
-        setSelectedService(res.services[0].name)
-        setSelectedMethod(res.services[0].methods[0] || '')
-        setGrpcResponse(`// Loaded ${res.services.length} gRPC service(s) from ${targetPath}`)
+        const enriched = res.services.map((s: any) => ({
+          ...s,
+          methodDetails: s.methodDetails || (res as any).serviceMethodDetails?.[s.name],
+        }))
+        setGrpcServices(enriched)
+        setSelectedService(enriched[0].name)
+        setSelectedMethod(enriched[0].methods[0] || '')
+        setGrpcResponse(`// Loaded ${enriched.length} gRPC service(s) from ${targetPath}`)
       } else {
         setGrpcServices([])
         setGrpcResponse(`// Proto inspection failed: ${res.error || 'No services found'}`)
       }
+    } catch (err: any) {
+      setGrpcServices([])
+      setGrpcResponse(`// Proto inspection error: ${err?.message || String(err)}`)
     } finally {
       setIsGrpcRunning(false)
     }
@@ -170,6 +219,8 @@ export const GraphQLStudioView: React.FC = () => {
       })
       setGrpcLatency(res.latencyMs)
       setGrpcResponse(res.ok ? JSON.stringify(res.response, null, 2) : `gRPC Error: ${res.error}`)
+    } catch (err: any) {
+      setGrpcResponse(`gRPC Invocation Error: ${err?.message || String(err)}`)
     } finally {
       setIsGrpcRunning(false)
     }
@@ -180,12 +231,18 @@ export const GraphQLStudioView: React.FC = () => {
     try {
       const p = JSON.parse(headersJson || '{}')
       if (p && typeof p === 'object' && !Array.isArray(p)) parsedHeaders = p
-    } catch {}
+    } catch {
+      // ignore invalid JSON while typing
+    }
     return graphQLStudioService.exportCode(queryCode, exportLang, endpointUrl, variablesJson, parsedHeaders)
   }, [queryCode, exportLang, endpointUrl, variablesJson, headersJson])
 
   const copyToClipboard = (text: string, key: string) => {
-    navigator.clipboard.writeText(text)
+    try {
+      void navigator.clipboard?.writeText(text)
+    } catch {
+      // ignore clipboard restrictions
+    }
     setCopiedKey(key)
     setTimeout(() => setCopiedKey(null), 1800)
   }
@@ -257,8 +314,32 @@ export const GraphQLStudioView: React.FC = () => {
           {/* Split Query Editor & Result Viewer */}
           <div className="composer-grid">
             <div className="editor-col">
-              <div className="col-header">
+              <div className="col-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
                 <span>GraphQL Query</span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                  {detectedOperations.length > 1 && (
+                    <select
+                      value={operationName}
+                      onChange={(e) => setOperationName(e.target.value)}
+                      className="endpoint-input"
+                      style={{ fontSize: 10, padding: '1px 4px', maxWidth: 120 }}
+                      title="Select operationName to execute"
+                    >
+                      <option value="">Auto Operation</option>
+                      {detectedOperations.map((op) => (
+                        <option key={op} value={op}>{op}</option>
+                      ))}
+                    </select>
+                  )}
+                  <button
+                    type="button"
+                    className="gql-mini-btn glass-interactive"
+                    onClick={() => setQueryCode(graphQLStudioService.prettifyQuery(queryCode))}
+                    title="Format / Prettify GraphQL Query"
+                  >
+                    Format
+                  </button>
+                </div>
               </div>
               <textarea
                 value={queryCode}
@@ -334,8 +415,8 @@ export const GraphQLStudioView: React.FC = () => {
       {/* Schema Introspection Explorer */}
       {activeTab === 'schema' && (
         <div className="schema-layout">
-          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-            <div className="schema-search-box" style={{ flex: 1 }}>
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+            <div className="schema-search-box" style={{ flex: 1, minWidth: 140 }}>
               <Search size={12} className="search-icon" />
               <input
                 type="text"
@@ -345,6 +426,14 @@ export const GraphQLStudioView: React.FC = () => {
                 className="schema-search-input"
               />
             </div>
+            <button
+              className="gql-mini-btn glass-interactive"
+              onClick={() => copyToClipboard(graphQLStudioService.exportSchemaSdl(schemaDoc.types), 'gql_sdl')}
+              title="Copy full schema as GraphQL SDL"
+            >
+              {copiedKey === 'gql_sdl' ? <Check size={11} /> : <Copy size={11} />}
+              <span>{copiedKey === 'gql_sdl' ? 'Copied SDL' : 'SDL'}</span>
+            </button>
             <button
               className="run-query-btn glass-interactive"
               onClick={() => void handleIntrospectLive()}
@@ -369,7 +458,20 @@ export const GraphQLStudioView: React.FC = () => {
                   <div className="fields-table">
                     {t.fields.map((f) => (
                       <div key={f.name} className="field-row" style={{ flexWrap: 'wrap' }}>
-                        <span className="field-name">
+                        <span
+                          className="field-name"
+                          style={{ cursor: 'pointer' }}
+                          title="Click to insert field into query editor"
+                          onClick={() => {
+                            const argsCall =
+                              f.args && f.args.length > 0
+                                ? `(${f.args.map((a) => `${a.name}: null`).join(', ')})`
+                                : ''
+                            const snippet = `  ${f.name}${argsCall}`
+                            setQueryCode((prev) => `${prev.trimEnd()}\n${snippet}\n`)
+                            setActiveTab('composer')
+                          }}
+                        >
                           {f.name}
                           {f.args && f.args.length > 0 && (
                             <span style={{ opacity: 0.72, fontWeight: 400 }}>
@@ -458,15 +560,78 @@ export const GraphQLStudioView: React.FC = () => {
 
           <div className="composer-grid">
             <div className="editor-col">
-              <div className="col-header"><span>Request Payload (JSON)</span></div>
-              <textarea value={grpcPayload} onChange={(e) => setGrpcPayload(e.target.value)} className="query-textarea" rows={8} />
+              <div className="col-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 4 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <span>Request Payload (JSON)</span>
+                  {selectedMethodMeta && (
+                    <span className="kind-pill object" style={{ fontSize: 9 }}>
+                      {selectedMethodMeta.requestStream && selectedMethodMeta.responseStream
+                        ? 'BIDI STREAM'
+                        : selectedMethodMeta.responseStream
+                          ? 'SERVER STREAM'
+                          : selectedMethodMeta.requestStream
+                            ? 'CLIENT STREAM'
+                            : 'UNARY'}
+                    </span>
+                  )}
+                </div>
+                <div style={{ display: 'flex', gap: 4 }}>
+                  {selectedMethodMeta && (
+                    <button
+                      type="button"
+                      className="gql-mini-btn glass-interactive"
+                      onClick={() => setGrpcPayload(JSON.stringify(selectedMethodMeta.samplePayload || {}, null, 2))}
+                      title="Fill sample payload from .proto message schema"
+                    >
+                      Sample Payload
+                    </button>
+                  )}
+                  {selectedService && selectedMethod && (
+                    <button
+                      type="button"
+                      className="gql-mini-btn glass-interactive"
+                      onClick={() =>
+                        copyToClipboard(
+                          graphQLStudioService.exportGrpcCode(
+                            protoPath,
+                            grpcAddress,
+                            selectedService,
+                            selectedMethod,
+                            grpcPayload,
+                            grpcUseTls,
+                            'grpcurl'
+                          ),
+                          'grpc_curl'
+                        )
+                      }
+                      title="Copy grpcurl command"
+                    >
+                      {copiedKey === 'grpc_curl' ? <Check size={10} /> : <Copy size={10} />}
+                      <span>{copiedKey === 'grpc_curl' ? 'Copied' : 'grpcurl'}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+              <textarea value={grpcPayload} onChange={(e) => setGrpcPayload(e.target.value)} className="query-textarea" rows={7} />
               <div className="variables-header"><span>gRPC Metadata Headers (JSON)</span></div>
               <textarea value={grpcMetadata} onChange={(e) => setGrpcMetadata(e.target.value)} className="variables-textarea" rows={3} />
             </div>
             <div className="result-col">
               <div className="col-header result-head">
                 <span>gRPC Response</span>
-                {grpcLatency !== null && <span className="timing">{grpcLatency}ms</span>}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  {grpcLatency !== null && <span className="timing">{grpcLatency}ms</span>}
+                  {grpcResponse && (
+                    <button
+                      type="button"
+                      className="copy-res-btn glass-interactive"
+                      onClick={() => copyToClipboard(grpcResponse, 'grpc_res')}
+                      title="Copy gRPC Response"
+                    >
+                      {copiedKey === 'grpc_res' ? <Check size={11} /> : <Copy size={11} />}
+                    </button>
+                  )}
+                </div>
               </div>
               <pre className="result-body-box">
                 <code>{grpcResponse || '// Load a .proto file, pick Service & Method, and click Invoke RPC'}</code>

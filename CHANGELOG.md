@@ -5,6 +5,34 @@ All notable changes to **IndoctrinatedEdit** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [6.3.0] - 2026-11-30
+
+### 🚀 Minor Release: Pro Extension Power Suite, Guided Antigravity ACP Onboarding, Deep Cleanup & Standardized Test Nomenclature
+
+IndoctrinatedEdit **6.3.0** elevates all license-gated Pro extensions and supporting backends with real executable workflows, guided Antigravity ACP onboarding/AI fallback, elimination of silent mock fallbacks, and clean topic-based test organization:
+
+#### ✨ Guided Antigravity ACP Onboarding & Smart Fallbacks
+- **Guided CLI Detection, Install & Google Sign-In (`AntigravityStudioView.tsx`, `antigravityAcpService.ts`, `antigravity-acp-service.ts`)**: Added `detectCli`, guided installer / custom binary path picker, persistent profile settings, and interactive Google authentication login flow when `agy acp` is missing or unauthenticated.
+- **Native Fallback to AI Multi-Model Chat (`RightAuxiliaryPane.tsx`, `App.tsx`)**: One-click handoff to the built-in BYOK AI Assistant when users prefer using their own API keys before setting up `agy acp`.
+
+#### 💎 Pro Extension Power Upgrades (`isPro: true` Suite)
+- **Locked Trial Showcase (`LockedExtensionView.tsx`)**: Added curated Pro capability highlights across all 9 Pro extensions on the trial/license card.
+- **Docker & Kubernetes Studio**: Live container and pod `Follow (-f)` log streaming (`InfraProcessStreamer`), interactive `@xterm/xterm` PTY shells (`InfraPtyTerminal` for `docker exec -it` and `kubectl exec -it`), structured `Container Inspect` viewer, Kubeconfig context switcher, `kubectl top` metrics, volume sizing via `docker system df -v`, and editable Compose YAML with stdin Compose Up/Down.
+- **Cryptography & DevTools Studio (CryptoLab)**: Fixed sample HS256 JWT signing with genuine RFC 2104 HMAC-SHA256; added genuine FIPS 180-4 SHA-512, synchronous RFC 6238 HMAC-SHA1 TOTP, asymmetric JWT (`RS256`/`ES256`/`EdDSA`) signing & JWKS verification, RFC 7517 JWKS export, Password KDF Workbench (`scrypt`/`PBKDF2-SHA512`), File Integrity Checksum Verifier, Live Remote TLS probe (`tlsInspect`), KeyPair SHA-256 fingerprint display, and PKCS#10 CSR + extended SAN ASN.1 DER inspection.
+- **SVG & Asset Studio**: Binary multi-size `favicon.ico` encoder (16/32/48/64px PNG frames), configurable optimizer (decimal rounding, metadata stripping, empty `<g>` pruning), Multi-Color Palette Swapper, Vue 3 SFC / Svelte 5 / CSS `mask-image` exports, targeted path editing (`M`/`L`/`H`/`V`/`C`/`S`/`Q`/`T`/`A`/`Z`), and sprite `<symbol>` wrapper stripping.
+- **AI Multi-Model Assistant**: Model-agnostic multi-thread conversation persistence & switcher, multi-attachment context pills (`@selection`, `@file`, `@problems`, `@terminal`, `@git` with live diffs, `@workspace`), multimodal image attachments forwarded to Vercel AI SDK, full Markdown renderer (headings, lists, tables, blockquotes, clickable file links), batch `Apply All` diffs, `Copy`/`Regenerate`, slash commands (`/compact`, `/clear`, `/plan`, `/act`, `/export`), configurable temperature & `maxOutputTokens`, and updated `MODEL_PRICING` with cached token discounts.
+- **MockLab Pro**: Route duplication, traffic-to-route promotion, OpenAPI 3.0.3 import & export, Express.js stub export, HAR 1.2 traffic export, cURL export, chaos fault rate & latency jitter simulation, and unified `{{params.*}}` template expansion.
+- **GraphQL & gRPC Studio**: `prettifyQuery`, SDL export, sample payload synthesis, streaming RPC flags, Apollo/urql mutation & subscription hook codegen, `@grpc/grpc-js` & `grpcurl` codegen, and `operationName` support while keeping `inspectGrpcProto` backward compatible.
+- **WebSocket & Remote Protocol Studios**: Built-in Local WS Echo Server controls, `TCP / TLS` mode, Socket.IO/STOMP/JSON frame decoding, saved profiles with inline save bar, NDJSON export; OpenSSH PTY shell vs Exec runner, `-L`/`-R`/`-D` port tunnels, `~/.ssh/config` & `known_hosts` viewer, inline remote folder creation, and binary-safe SFTP/FTP transfers.
+
+#### 🛡️ Deep Scan & Code Cleanup
+- **Honest Transport Failures**: Eliminated silent `[Simulated]` / `200 OK` fallbacks for unreachable non-`mock://` WebSocket/SSE targets (`socketService.ts`), external GraphQL endpoints (`graphQLStudioService.ts`), and external stdio MCP servers outside Electron (`mcpService.ts`); explicitly tagged virtual MockLab/REST sandbox headers.
+- **Component Cleanup**: Deduplicated helper logic (`parseJwtPayloadDraft`, `computeComposeYaml`, `parseRunnerHeaders`, `getSshConn`/`getFtpConn`, `writeWorkspaceFileWithFallback`), replaced browser `prompt()` dialogs with inline UI controls, removed stale `useEffect` / `useMemo` dependencies, and guarded all async clipboard & IPC calls.
+
+#### 🧪 Standardized Test Nomenclature & Verification
+- **Descriptive Test Naming**: Renamed all 23 legacy `phase*` and `extensionFeatureEnhancementsPhase*` test files to descriptive multi-topic names matching the rest of `test/`.
+- **Full Suite Passing**: `105` test files passing (`803` tests passing, 0 skipped), `npx tsc --noEmit --noUnusedLocals` passing with 0 errors, and clean Vite + Electron production build verified.
+
 ## [6.2.0] - 2026-11-20
 
 ### 🚀 Major Release: Unified AI Key & Endpoint Vault, Command Palette Deep Expansion & Studio Ecosystem Completeness

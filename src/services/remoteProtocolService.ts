@@ -226,6 +226,115 @@ class RemoteProtocolService {
     return await infra.ftpWrite(spec)
   }
 
+  public joinRemotePath(basePath: string, name: string): string {
+    const cleanBase = (basePath || '/').trim()
+    if (!cleanBase || cleanBase === '/') return `/${name.replace(/^\/+/, '')}`
+    return `${cleanBase.replace(/\/+$/, '')}/${name.replace(/^\/+/, '')}`
+  }
+
+  public async sftpMkdir(spec: {
+    host: string
+    port: number
+    username: string
+    keyPath?: string
+    remoteDir: string
+  }): Promise<{ ok: boolean; error?: string }> {
+    const infra = typeof window !== 'undefined' ? (window as any).electronAPI?.infra : undefined
+    if (!infra?.sftpMkdir) return { ok: false, error: 'SFTP mkdir requires the Electron desktop app.' }
+    return await infra.sftpMkdir(spec)
+  }
+
+  public async sftpRename(spec: {
+    host: string
+    port: number
+    username: string
+    keyPath?: string
+    fromPath: string
+    toPath: string
+  }): Promise<{ ok: boolean; error?: string }> {
+    const infra = typeof window !== 'undefined' ? (window as any).electronAPI?.infra : undefined
+    if (!infra?.sftpRename) return { ok: false, error: 'SFTP rename requires the Electron desktop app.' }
+    return await infra.sftpRename(spec)
+  }
+
+  public async readSshConfig(): Promise<{
+    ok: boolean
+    entries: Array<{ alias: string; hostName: string; port: number; user: string; identityFile?: string }>
+    error?: string
+  }> {
+    const infra = typeof window !== 'undefined' ? (window as any).electronAPI?.infra : undefined
+    if (!infra?.sshReadConfig) return { ok: false, entries: [], error: 'Requires Electron desktop app.' }
+    return await infra.sshReadConfig()
+  }
+
+  public async readKnownHosts(): Promise<{
+    ok: boolean
+    entries: Array<{ host: string; keyType: string; preview: string }>
+    error?: string
+  }> {
+    const infra = typeof window !== 'undefined' ? (window as any).electronAPI?.infra : undefined
+    if (!infra?.sshReadKnownHosts) return { ok: false, entries: [], error: 'Requires Electron desktop app.' }
+    return await infra.sshReadKnownHosts()
+  }
+
+  public async removeKnownHost(host: string): Promise<{ ok: boolean; error?: string }> {
+    const infra = typeof window !== 'undefined' ? (window as any).electronAPI?.infra : undefined
+    if (!infra?.sshRemoveKnownHost) return { ok: false, error: 'Requires Electron desktop app.' }
+    return await infra.sshRemoveKnownHost(host)
+  }
+
+  public async startTunnel(spec: {
+    id: string
+    type: 'L' | 'R' | 'D'
+    localPort: number
+    remoteHost?: string
+    remotePort?: number
+    sshHost: string
+    sshPort?: number
+    username: string
+    keyPath?: string
+  }): Promise<{ ok: boolean; error?: string }> {
+    const infra = typeof window !== 'undefined' ? (window as any).electronAPI?.infra : undefined
+    if (!infra?.tunnelStart) return { ok: false, error: 'SSH tunnels require the Electron desktop app.' }
+    return await infra.tunnelStart(spec)
+  }
+
+  public async stopTunnel(id: string): Promise<boolean> {
+    const infra = typeof window !== 'undefined' ? (window as any).electronAPI?.infra : undefined
+    return infra?.tunnelStop ? await infra.tunnelStop(id) : false
+  }
+
+  public async listTunnels(): Promise<Array<any>> {
+    const infra = typeof window !== 'undefined' ? (window as any).electronAPI?.infra : undefined
+    return infra?.tunnelList ? await infra.tunnelList() : []
+  }
+
+  public async ftpDownloadBinary(spec: {
+    host: string
+    port?: number
+    username: string
+    password?: string
+    remoteFile: string
+    localPath: string
+  }): Promise<{ ok: boolean; bytes?: number; error?: string }> {
+    const infra = typeof window !== 'undefined' ? (window as any).electronAPI?.infra : undefined
+    if (!infra?.ftpDownloadBinary) return { ok: false, error: 'Requires Electron desktop app.' }
+    return await infra.ftpDownloadBinary(spec)
+  }
+
+  public async ftpUploadBinary(spec: {
+    host: string
+    port?: number
+    username: string
+    password?: string
+    localPath: string
+    remoteFile: string
+  }): Promise<{ ok: boolean; error?: string }> {
+    const infra = typeof window !== 'undefined' ? (window as any).electronAPI?.infra : undefined
+    if (!infra?.ftpUploadBinary) return { ok: false, error: 'Requires Electron desktop app.' }
+    return await infra.ftpUploadBinary(spec)
+  }
+
   public async ftpDelete(spec: {
     host: string
     port?: number

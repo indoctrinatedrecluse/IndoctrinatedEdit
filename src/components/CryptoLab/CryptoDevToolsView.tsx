@@ -32,16 +32,33 @@ export const CryptoDevToolsView: React.FC<CryptoDevToolsViewProps> = () => {
   // 1. JWT State
   const [jwtInput, setJwtInput] = useState<string>('')
   const [decodedJwt, setDecodedJwt] = useState<JwtDecoded | null>(null)
+  const [jwtMode, setJwtMode] = useState<'hmac' | 'asymmetric'>('hmac')
   const [jwtSecret, setJwtSecret] = useState<string>('my-256-bit-secret')
   const [jwtAlg, setJwtAlg] = useState<'HS256' | 'HS384' | 'HS512'>('HS256')
+  const [jwtAsymAlg, setJwtAsymAlg] = useState<'RS256' | 'ES256' | 'EdDSA'>('ES256')
+  const [jwtPublicOrJwk, setJwtPublicOrJwk] = useState<string>('')
+  const [jwtPrivatePem, setJwtPrivatePem] = useState<string>('')
   const [jwtPayloadDraft, setJwtPayloadDraft] = useState<string>('')
   const [jwtPayloadError, setJwtPayloadError] = useState<string | null>(null)
-  const [jwtVerifyResult, setJwtVerifyResult] = useState<{ valid: boolean; algorithm: string; reason?: string } | null>(null)
+  const [jwtVerifyResult, setJwtVerifyResult] = useState<{ valid: boolean; algorithm: string; matchedKid?: string; reason?: string } | null>(null)
 
-  // 2. Hash State
+  // 2. Hash State (+ KDF & File Checksum)
   const [hashInput, setHashInput] = useState<string>('Hello IndoctrinatedEdit')
   const [hmacKey, setHmacKey] = useState<string>('secret_key_123')
   const [hashes, setHashes] = useState<HashResult[]>([])
+  const [kdfAlgo, setKdfAlgo] = useState<'scrypt' | 'pbkdf2'>('scrypt')
+  const [kdfPassword, setKdfPassword] = useState<string>('correct-horse-battery-staple')
+  const [kdfSalt, setKdfSalt] = useState<string>('')
+  const [kdfResult, setKdfResult] = useState<{ formatted?: string; hashHex?: string; salt?: string; error?: string } | null>(null)
+  const [fileChecksumResult, setFileChecksumResult] = useState<{
+    name: string
+    sizeBytes: number
+    md5: string
+    sha1: string
+    sha256: string
+    sha512: string
+  } | null>(null)
+  const [expectedChecksum, setExpectedChecksum] = useState<string>('')
 
   // 3. Encoder State
   const [encodeType, setEncodeType] = useState<string>('base64')
@@ -78,17 +95,22 @@ export const CryptoDevToolsView: React.FC<CryptoDevToolsViewProps> = () => {
 
   // 7. KeyPair State
   const [keyPairType, setKeyPairType] = useState<KeyPairResult['keyType']>('RSA-2048')
-  const [keyPairResult, setKeyPairResult] = useState<KeyPairResult | null>(null)
+  const [keyPairResult, setKeyPairResult] = useState<(KeyPairResult & { fingerprint?: string }) | null>(null)
   const [keyPairError, setKeyPairError] = useState<string | null>(null)
   const [isGeneratingKey, setIsGeneratingKey] = useState<boolean>(false)
+  const [jwkExportText, setJwkExportText] = useState<string>('')
 
   // 8. TOTP 2FA State (RFC 6238 Web Crypto HMAC-SHA1)
   const [totpSecret, setTotpSecret] = useState<string>('JBSWY3DPEHPK3PXP')
   const [totpData, setTotpData] = useState<{ code: string; remainingSeconds: number; uri: string } | null>(null)
 
-  // 9. X.509 Certificate Inspector State (ASN.1 DER)
+  // 9. X.509 Certificate Inspector & Live TLS State
   const [x509Pem, setX509Pem] = useState<string>('')
   const [x509Result, setX509Result] = useState<ReturnType<typeof cryptoDevToolsService.inspectCertificate> | null>(null)
+  const [tlsHost, setTlsHost] = useState<string>('example.com')
+  const [tlsPort, setTlsPort] = useState<number>(443)
+  const [tlsProbeResult, setTlsProbeResult] = useState<any>(null)
+  const [isProbingTls, setIsProbingTls] = useState<boolean>(false)
 
   // 10. AES-256-GCM Encrypt/Decrypt State
   const [aesPassphrase, setAesPassphrase] = useState<string>('')
@@ -112,21 +134,60 @@ export const CryptoDevToolsView: React.FC<CryptoDevToolsViewProps> = () => {
     handleConvertEpoch(epochInput)
     handleTransformFormat(formatInput, formatFrom, formatTo)
     handleGenerateKeyPair(keyPairType)
-    void cryptoDevToolsService.generateTotpAsync(totpSecret).then(setTotpData)
+    let cancelled = false
+    void cryptoDevToolsService
+      .generateTotpAsync(totpSecret)
+      .then((d) => {
+        if (!cancelled) setTotpData(d)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
   }, [])
 
   useEffect(() => {
     if (activeTab !== 'totp') return
-    const tick = () => void cryptoDevToolsService.generateTotpAsync(totpSecret).then(setTotpData)
+    let cancelled = false
+    const tick = () => {
+      void cryptoDevToolsService
+        .generateTotpAsync(totpSecret)
+        .then((d) => {
+          if (!cancelled) setTotpData(d)
+        })
+        .catch(() => {})
+    }
     tick()
     const timer = setInterval(tick, 1000)
-    return () => clearInterval(timer)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
   }, [activeTab, totpSecret])
 
   const copyToClipboard = (text: string, keyId: string) => {
-    navigator.clipboard.writeText(text)
+    try {
+      void navigator.clipboard?.writeText(text)
+    } catch {
+      // ignore clipboard denial
+    }
     setCopiedKey(keyId)
     setTimeout(() => setCopiedKey(null), 1800)
+  }
+
+  const parseJwtPayloadDraft = (): Record<string, any> | null => {
+    try {
+      const payload = jwtPayloadDraft.trim()
+        ? JSON.parse(jwtPayloadDraft)
+        : decodedJwt && !decodedJwt.error && Object.keys(decodedJwt.payload).length > 0
+          ? decodedJwt.payload
+          : { sub: 'usr_1', iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + 3600 }
+      setJwtPayloadError(null)
+      return payload
+    } catch (err: any) {
+      setJwtPayloadError(`Invalid Payload JSON: ${err?.message || 'Syntax error'}`)
+      return null
+    }
   }
 
   // --- Handlers ---
@@ -302,64 +363,153 @@ export const CryptoDevToolsView: React.FC<CryptoDevToolsViewProps> = () => {
             />
 
             <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 6, flexWrap: 'wrap' }}>
-              <input
-                type="password"
-                className="crypto-input glass-panel"
-                style={{ flex: 1, minWidth: 160, padding: '4px 8px', fontSize: 11 }}
-                placeholder="HMAC Secret for HS256/384/512 sign & verify..."
-                value={jwtSecret}
-                onChange={(e) => setJwtSecret(e.target.value)}
-              />
               <select
                 className="crypto-input glass-panel"
-                style={{ width: 82, padding: '4px 6px', fontSize: 11 }}
-                value={jwtAlg}
-                onChange={(e) => setJwtAlg(e.target.value as 'HS256' | 'HS384' | 'HS512')}
-                title="HMAC signing algorithm"
+                style={{ width: 120, padding: '4px 6px', fontSize: 11 }}
+                value={jwtMode}
+                onChange={(e) => {
+                  setJwtMode(e.target.value as 'hmac' | 'asymmetric')
+                  setJwtVerifyResult(null)
+                }}
               >
-                <option value="HS256">HS256</option>
-                <option value="HS384">HS384</option>
-                <option value="HS512">HS512</option>
+                <option value="hmac">HMAC (HS*)</option>
+                <option value="asymmetric">Asymmetric / JWKS</option>
               </select>
-              <button
-                className="section-action-btn glass-interactive"
-                onClick={async () => {
-                  const res = await cryptoDevToolsService.verifyJwtAsync(jwtInput, jwtSecret)
-                  setJwtVerifyResult(res)
-                }}
-              >
-                <ShieldCheck size={11} /> Verify Signature
-              </button>
-              <button
-                className="section-action-btn glass-interactive"
-                onClick={async () => {
-                  let payload: Record<string, any>
-                  try {
-                    payload = jwtPayloadDraft.trim()
-                      ? JSON.parse(jwtPayloadDraft)
-                      : decodedJwt && !decodedJwt.error && Object.keys(decodedJwt.payload).length > 0
-                        ? decodedJwt.payload
-                        : { sub: 'usr_1', iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + 3600 }
-                    setJwtPayloadError(null)
-                  } catch (err: any) {
-                    setJwtPayloadError(`Invalid Payload JSON: ${err?.message || 'Syntax error'}`)
-                    return
-                  }
-                  const signed = await cryptoDevToolsService.signJwtAsync(payload, jwtSecret, jwtAlg)
-                  handleJwtChange(signed)
-                  setJwtVerifyResult({ valid: true, algorithm: jwtAlg })
-                }}
-              >
-                <Lock size={11} /> Sign {jwtAlg}
-              </button>
+
+              {jwtMode === 'hmac' ? (
+                <>
+                  <input
+                    type="password"
+                    className="crypto-input glass-panel"
+                    style={{ flex: 1, minWidth: 150, padding: '4px 8px', fontSize: 11 }}
+                    placeholder="HMAC Secret for HS256/384/512 sign & verify..."
+                    value={jwtSecret}
+                    onChange={(e) => setJwtSecret(e.target.value)}
+                  />
+                  <select
+                    className="crypto-input glass-panel"
+                    style={{ width: 82, padding: '4px 6px', fontSize: 11 }}
+                    value={jwtAlg}
+                    onChange={(e) => setJwtAlg(e.target.value as 'HS256' | 'HS384' | 'HS512')}
+                    title="HMAC signing algorithm"
+                  >
+                    <option value="HS256">HS256</option>
+                    <option value="HS384">HS384</option>
+                    <option value="HS512">HS512</option>
+                  </select>
+                  <button
+                    className="section-action-btn glass-interactive"
+                    onClick={async () => {
+                      const res = await cryptoDevToolsService.verifyJwtAsync(jwtInput, jwtSecret)
+                      setJwtVerifyResult(res)
+                    }}
+                  >
+                    <ShieldCheck size={11} /> Verify Signature
+                  </button>
+                  <button
+                    className="section-action-btn glass-interactive"
+                    onClick={async () => {
+                      const payload = parseJwtPayloadDraft()
+                      if (!payload) return
+                      try {
+                        const signed = await cryptoDevToolsService.signJwtAsync(payload, jwtSecret, jwtAlg)
+                        handleJwtChange(signed)
+                        setJwtVerifyResult({ valid: true, algorithm: jwtAlg })
+                      } catch (err: any) {
+                        setJwtVerifyResult({ valid: false, algorithm: jwtAlg, reason: err?.message || 'Signing failed' })
+                      }
+                    }}
+                  >
+                    <Lock size={11} /> Sign {jwtAlg}
+                  </button>
+                </>
+              ) : (
+                <>
+                  <select
+                    className="crypto-input glass-panel"
+                    style={{ width: 88, padding: '4px 6px', fontSize: 11 }}
+                    value={jwtAsymAlg}
+                    onChange={(e) => setJwtAsymAlg(e.target.value as 'RS256' | 'ES256' | 'EdDSA')}
+                  >
+                    <option value="ES256">ES256</option>
+                    <option value="RS256">RS256</option>
+                    <option value="EdDSA">EdDSA</option>
+                  </select>
+                  {keyPairResult && (
+                    <button
+                      className="section-action-btn glass-interactive"
+                      onClick={() => {
+                        setJwtPublicOrJwk(keyPairResult.publicKey)
+                        setJwtPrivatePem(keyPairResult.privateKey)
+                        if (keyPairResult.keyType === 'ECDSA-P256') setJwtAsymAlg('ES256')
+                        else if (keyPairResult.keyType === 'Ed25519') setJwtAsymAlg('EdDSA')
+                        else setJwtAsymAlg('RS256')
+                      }}
+                    >
+                      <Key size={11} /> Use Generated {keyPairResult.keyType}
+                    </button>
+                  )}
+                  <button
+                    className="section-action-btn glass-interactive"
+                    onClick={async () => {
+                      try {
+                        const res = await cryptoDevToolsService.verifyJwtAsymmetricAsync(jwtInput, jwtPublicOrJwk)
+                        setJwtVerifyResult(res)
+                      } catch (err: any) {
+                        setJwtVerifyResult({ valid: false, algorithm: jwtAsymAlg, reason: err?.message || 'Verification failed' })
+                      }
+                    }}
+                  >
+                    <ShieldCheck size={11} /> Verify Asymmetric / JWKS
+                  </button>
+                  <button
+                    className="section-action-btn glass-interactive"
+                    onClick={async () => {
+                      const payload = parseJwtPayloadDraft()
+                      if (!payload) return
+                      try {
+                        const signed = await cryptoDevToolsService.signJwtAsymmetricAsync(payload, jwtPrivatePem, jwtAsymAlg)
+                        handleJwtChange(signed)
+                        setJwtVerifyResult({ valid: true, algorithm: jwtAsymAlg })
+                      } catch (err: any) {
+                        setJwtVerifyResult({ valid: false, algorithm: jwtAsymAlg, reason: err?.message || 'Sign failed' })
+                      }
+                    }}
+                  >
+                    <Lock size={11} /> Sign {jwtAsymAlg}
+                  </button>
+                </>
+              )}
+
               {jwtVerifyResult && (
                 <span className={`jwt-badge ${jwtVerifyResult.valid ? 'valid' : 'expired'}`}>
                   {jwtVerifyResult.valid
-                    ? `✔ Valid ${jwtVerifyResult.algorithm} Signature`
+                    ? `✔ Valid ${jwtVerifyResult.algorithm} Signature${jwtVerifyResult.matchedKid ? ` (kid: ${jwtVerifyResult.matchedKid})` : ''}`
                     : `✖ Invalid: ${jwtVerifyResult.reason || 'Mismatch'}`}
                 </span>
               )}
             </div>
+
+            {jwtMode === 'asymmetric' && (
+              <div className="encoder-io-grid" style={{ marginTop: 6 }}>
+                <textarea
+                  className="crypto-textarea glass-panel"
+                  rows={3}
+                  style={{ fontSize: 10.5, fontFamily: 'monospace' }}
+                  placeholder="SPKI Public Key PEM (-----BEGIN PUBLIC KEY-----) OR JWK / JWKS JSON ({ keys: [...] }) for Verification..."
+                  value={jwtPublicOrJwk}
+                  onChange={(e) => setJwtPublicOrJwk(e.target.value)}
+                />
+                <textarea
+                  className="crypto-textarea glass-panel"
+                  rows={3}
+                  style={{ fontSize: 10.5, fontFamily: 'monospace' }}
+                  placeholder="PKCS#8 Private Key PEM (-----BEGIN PRIVATE KEY-----) for Asymmetric Signing..."
+                  value={jwtPrivatePem}
+                  onChange={(e) => setJwtPrivatePem(e.target.value)}
+                />
+              </div>
+            )}
 
             {decodedJwt && (
               <div className="jwt-analysis-grid">
@@ -478,6 +628,141 @@ export const CryptoDevToolsView: React.FC<CryptoDevToolsViewProps> = () => {
                   </div>
                 </div>
               ))}
+            </div>
+
+            {/* Password KDF Workbench (scrypt / PBKDF2) */}
+            <div className="glass-panel" style={{ padding: 10, borderRadius: 8, marginTop: 4, display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <span className="section-label">PASSWORD KDF WORKBENCH (SCRYPT / PBKDF2-SHA512)</span>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <select
+                  className="crypto-input glass-panel"
+                  style={{ width: 105, padding: '4px 6px', fontSize: 11 }}
+                  value={kdfAlgo}
+                  onChange={(e) => setKdfAlgo(e.target.value as 'scrypt' | 'pbkdf2')}
+                >
+                  <option value="scrypt">scrypt</option>
+                  <option value="pbkdf2">PBKDF2</option>
+                </select>
+                <input
+                  type="text"
+                  className="crypto-input glass-panel"
+                  style={{ flex: 1, minWidth: 140, padding: '4px 8px', fontSize: 11 }}
+                  placeholder="Password..."
+                  value={kdfPassword}
+                  onChange={(e) => setKdfPassword(e.target.value)}
+                />
+                <input
+                  type="text"
+                  className="crypto-input glass-panel"
+                  style={{ width: 140, padding: '4px 8px', fontSize: 11 }}
+                  placeholder="Salt (auto if empty)"
+                  value={kdfSalt}
+                  onChange={(e) => setKdfSalt(e.target.value)}
+                />
+                <button
+                  className="section-action-btn glass-interactive"
+                  onClick={async () => {
+                    try {
+                      const infra = window.electronAPI?.infra
+                      if (infra?.kdfHash) {
+                        const res = await infra.kdfHash({ algorithm: kdfAlgo, password: kdfPassword, salt: kdfSalt || undefined })
+                        setKdfResult(res)
+                        return
+                      }
+                      // Web Crypto PBKDF2 fallback with cryptographically random salt
+                      const randomBytes = globalThis.crypto.getRandomValues(new Uint8Array(16))
+                      const autoSalt = Array.from(randomBytes, (b) => b.toString(16).padStart(2, '0')).join('')
+                      const saltStr = kdfSalt || autoSalt
+                      const enc = new TextEncoder()
+                      const keyMat = await globalThis.crypto.subtle.importKey('raw', enc.encode(kdfPassword), 'PBKDF2', false, ['deriveBits'])
+                      const bits = await globalThis.crypto.subtle.deriveBits({ name: 'PBKDF2', salt: enc.encode(saltStr), iterations: 100000, hash: 'SHA-512' }, keyMat, 512)
+                      const hex = Array.from(new Uint8Array(bits), (b) => b.toString(16).padStart(2, '0')).join('')
+                      setKdfResult({ salt: saltStr, hashHex: hex, formatted: `$pbkdf2-sha512$i=100000$${saltStr}$${hex}` })
+                    } catch (err: any) {
+                      setKdfResult({ error: err?.message || 'KDF derivation failed' })
+                    }
+                  }}
+                >
+                  <Zap size={11} /> Derive Key
+                </button>
+              </div>
+              {kdfResult && (
+                <div style={{ fontSize: 11, fontFamily: 'monospace', wordBreak: 'break-all' }}>
+                  {kdfResult.error ? (
+                    <span style={{ color: '#FF453A' }}>{kdfResult.error}</span>
+                  ) : (
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                      <span style={{ color: '#64D2FF' }}>{kdfResult.formatted}</span>
+                      <button className="copy-chip" onClick={() => copyToClipboard(kdfResult.formatted || '', 'kdf-out')}>
+                        {copiedKey === 'kdf-out' ? <Check size={10} /> : <Copy size={10} />}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* File Checksum Verifier */}
+            <div className="glass-panel" style={{ padding: 10, borderRadius: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <span className="section-label">FILE INTEGRITY & CHECKSUM VERIFIER (MD5 / SHA-1 / SHA-256 / SHA-512)</span>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                <input
+                  type="file"
+                  style={{ fontSize: 11, maxWidth: 230 }}
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0]
+                    if (!file) return
+                    try {
+                      const nativePath = (file as any).path as string | undefined
+                      if (nativePath && window.electronAPI?.infra?.fileChecksum) {
+                        const res = await window.electronAPI.infra.fileChecksum(nativePath)
+                        if (res.ok && res.sha256) {
+                          setFileChecksumResult({
+                            name: file.name,
+                            sizeBytes: res.sizeBytes || file.size,
+                            md5: res.md5 || '',
+                            sha1: res.sha1 || '',
+                            sha256: res.sha256,
+                            sha512: res.sha512 || '',
+                          })
+                          return
+                        }
+                      }
+                      const buf = new Uint8Array(await file.arrayBuffer())
+                      const c = await cryptoDevToolsService.computeBytesChecksumsAsync(buf)
+                      setFileChecksumResult({ name: file.name, ...c })
+                    } catch {
+                      setFileChecksumResult(null)
+                    }
+                  }}
+                />
+                <input
+                  type="text"
+                  className="crypto-input glass-panel"
+                  style={{ flex: 1, minWidth: 160, padding: '4px 8px', fontSize: 11, fontFamily: 'monospace' }}
+                  placeholder="Optional expected checksum to verify against..."
+                  value={expectedChecksum}
+                  onChange={(e) => setExpectedChecksum(e.target.value)}
+                />
+              </div>
+              {fileChecksumResult && (
+                <div style={{ fontSize: 10.5, fontFamily: 'monospace', display: 'flex', flexDirection: 'column', gap: 3 }}>
+                  <div style={{ opacity: 0.75 }}>{fileChecksumResult.name} ({fileChecksumResult.sizeBytes} bytes)</div>
+                  {(['md5', 'sha1', 'sha256', 'sha512'] as const).map((alg) => {
+                    const val = fileChecksumResult[alg]
+                    const exp = expectedChecksum.trim().toLowerCase()
+                    const matched = exp.length >= 8 && val.toLowerCase() === exp
+                    return (
+                      <div key={alg} style={{ display: 'flex', justifyContent: 'space-between', gap: 6, color: matched ? '#30D158' : undefined }}>
+                        <span style={{ wordBreak: 'break-all' }}><strong>{alg.toUpperCase()}:</strong> {val} {matched ? '✔ MATCH' : ''}</span>
+                        <button className="copy-chip" onClick={() => copyToClipboard(val, `file-${alg}`)}>
+                          {copiedKey === `file-${alg}` ? <Check size={10} /> : <Copy size={10} />}
+                        </button>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -779,18 +1064,59 @@ export const CryptoDevToolsView: React.FC<CryptoDevToolsViewProps> = () => {
                   </button>
                 ))}
               </div>
-              <button
-                className="section-action-btn glass-interactive"
-                disabled={isGeneratingKey}
-                onClick={() => void handleGenerateKeyPair(keyPairType)}
-              >
-                <RefreshCw size={11} className={isGeneratingKey ? 'animate-spin' : ''} /> {isGeneratingKey ? 'Generating...' : 'Generate Keypair'}
-              </button>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <button
+                  className="section-action-btn glass-interactive"
+                  disabled={!keyPairResult}
+                  onClick={async () => {
+                    if (!keyPairResult) return
+                    try {
+                      const exported = await cryptoDevToolsService.exportPublicKeyAsJwkAsync(
+                        keyPairResult.publicKey,
+                        keyPairResult.keyType
+                      )
+                      setJwkExportText(JSON.stringify(exported.jwks, null, 2))
+                    } catch (err: any) {
+                      setJwkExportText(`JWK export failed: ${err?.message || 'Unsupported key format'}`)
+                    }
+                  }}
+                >
+                  <FileCode size={11} /> Export JWKS
+                </button>
+                <button
+                  className="section-action-btn glass-interactive"
+                  disabled={isGeneratingKey}
+                  onClick={() => {
+                    setJwkExportText('')
+                    void handleGenerateKeyPair(keyPairType)
+                  }}
+                >
+                  <RefreshCw size={11} className={isGeneratingKey ? 'animate-spin' : ''} /> {isGeneratingKey ? 'Generating...' : 'Generate Keypair'}
+                </button>
+              </div>
             </div>
+
+            {keyPairResult?.fingerprint && (
+              <div style={{ fontSize: 10.5, fontFamily: 'monospace', opacity: 0.85, color: '#64D2FF' }}>
+                Fingerprint: {keyPairResult.fingerprint}
+              </div>
+            )}
 
             {keyPairError && (
               <div className="glass-panel" style={{ padding: 10, color: '#FF453A', fontSize: 11, marginBottom: 8 }}>
                 {keyPairError}
+              </div>
+            )}
+
+            {jwkExportText && (
+              <div className="key-box glass-panel">
+                <div className="io-header">
+                  <span>PUBLIC JWKS (RFC 7517)</span>
+                  <button className="copy-chip" onClick={() => copyToClipboard(jwkExportText, 'jwks-out')}>
+                    {copiedKey === 'jwks-out' ? <Check size={10} /> : <Copy size={10} />}
+                  </button>
+                </div>
+                <pre className="key-pre">{jwkExportText}</pre>
               </div>
             )}
 
@@ -833,28 +1159,94 @@ export const CryptoDevToolsView: React.FC<CryptoDevToolsViewProps> = () => {
               placeholder="Base32 Secret (e.g. JBSWY3DPEHPK3PXP)"
             />
             {totpData && (
-              <div className="glass-panel" style={{ padding: 14, borderRadius: 10, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                <div>
-                  <div style={{ fontSize: 28, fontWeight: 700, letterSpacing: '0.18em', fontFamily: 'monospace', color: '#30D158' }}>
-                    {totpData.code.slice(0, 3)} {totpData.code.slice(3)}
+              <div className="glass-panel" style={{ padding: 14, borderRadius: 10, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <div>
+                    <div style={{ fontSize: 28, fontWeight: 700, letterSpacing: '0.18em', fontFamily: 'monospace', color: '#30D158' }}>
+                      {totpData.code.slice(0, 3)} {totpData.code.slice(3)}
+                    </div>
+                    <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4 }}>
+                      Refreshes in {totpData.remainingSeconds}s • 30s period • SHA-1
+                    </div>
                   </div>
-                  <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4 }}>
-                    Refreshes in {totpData.remainingSeconds}s • 30s period • SHA-1
-                  </div>
+                  <button className="section-action-btn glass-interactive" onClick={() => copyToClipboard(totpData.code, 'totp')}>
+                    {copiedKey === 'totp' ? <Check size={12} /> : <Copy size={12} />} Copy Code
+                  </button>
                 </div>
-                <button className="section-action-btn glass-interactive" onClick={() => copyToClipboard(totpData.code, 'totp')}>
-                  {copiedKey === 'totp' ? <Check size={12} /> : <Copy size={12} />} Copy Code
-                </button>
+                <div style={{ height: 4, borderRadius: 2, background: 'rgba(255,255,255,0.08)', overflow: 'hidden' }}>
+                  <div style={{ width: `${(totpData.remainingSeconds / 30) * 100}%`, height: '100%', background: totpData.remainingSeconds <= 5 ? '#FF9F0A' : '#30D158', transition: 'width 0.3s linear' }} />
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, fontSize: 10.5, fontFamily: 'monospace', opacity: 0.85, wordBreak: 'break-all' }}>
+                  <span>{totpData.uri}</span>
+                  <button className="copy-chip" onClick={() => copyToClipboard(totpData.uri, 'totp-uri')} title="Copy otpauth:// URI">
+                    {copiedKey === 'totp-uri' ? <Check size={10} /> : <Copy size={10} />}
+                  </button>
+                </div>
               </div>
             )}
           </div>
         )}
 
-        {/* TAB 9: X.509 ASN.1 DER CERTIFICATE INSPECTOR */}
+        {/* TAB 9: X.509 ASN.1 DER & LIVE TLS INSPECTOR */}
         {activeTab === 'x509' && (
           <div className="crypto-section" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div className="glass-panel" style={{ padding: 8, borderRadius: 8, display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+              <span className="section-label">LIVE TLS PROBE:</span>
+              <input
+                type="text"
+                className="crypto-input glass-panel"
+                style={{ flex: 1, minWidth: 140, padding: '4px 8px', fontSize: 11 }}
+                value={tlsHost}
+                onChange={(e) => setTlsHost(e.target.value)}
+                placeholder="Hostname (e.g. github.com)"
+              />
+              <input
+                type="number"
+                className="crypto-input glass-panel"
+                style={{ width: 68, padding: '4px 6px', fontSize: 11 }}
+                value={tlsPort}
+                onChange={(e) => setTlsPort(Number(e.target.value) || 443)}
+              />
+              <button
+                className="section-action-btn glass-interactive"
+                disabled={isProbingTls || !tlsHost.trim()}
+                onClick={async () => {
+                  const infra = window.electronAPI?.infra
+                  if (!infra?.tlsInspect) {
+                    setTlsProbeResult({ ok: false, error: 'Live TLS handshake requires Electron desktop runtime.' })
+                    return
+                  }
+                  setIsProbingTls(true)
+                  try {
+                    const res = await infra.tlsInspect({ host: tlsHost.trim(), port: tlsPort })
+                    setTlsProbeResult(res)
+                  } finally {
+                    setIsProbingTls(false)
+                  }
+                }}
+              >
+                <ShieldCheck size={11} /> {isProbingTls ? 'Probing...' : 'Inspect Remote TLS'}
+              </button>
+            </div>
+            {tlsProbeResult && (
+              <div className="glass-panel" style={{ padding: 10, borderRadius: 8, fontSize: 11, fontFamily: 'monospace', display: 'flex', flexDirection: 'column', gap: 3 }}>
+                {!tlsProbeResult.ok ? (
+                  <div style={{ color: '#FF453A' }}>TLS Probe Error: {tlsProbeResult.error}</div>
+                ) : (
+                  <>
+                    <div><strong>Endpoint:</strong> {tlsHost}:{tlsPort} • <strong>Protocol:</strong> {tlsProbeResult.info.protocol} • <strong>Authorized:</strong> {tlsProbeResult.info.authorized ? 'Yes ✔' : `No (${tlsProbeResult.info.authorizationError || 'Self-signed/Untrusted'})`}</div>
+                    <div><strong>Subject:</strong> {JSON.stringify(tlsProbeResult.info.subject)}</div>
+                    <div><strong>Issuer:</strong> {JSON.stringify(tlsProbeResult.info.issuer)}</div>
+                    <div><strong>Validity:</strong> {tlsProbeResult.info.validFrom} → {tlsProbeResult.info.validTo}</div>
+                    <div><strong>SANs:</strong> {tlsProbeResult.info.subjectaltname || 'None'}</div>
+                    <div style={{ wordBreak: 'break-all' }}><strong>SHA-256:</strong> {tlsProbeResult.info.fingerprint256}</div>
+                  </>
+                )}
+              </div>
+            )}
+
             <div className="section-toolbar">
-              <span className="section-label">X.509 CERTIFICATE INSPECTOR (ASN.1 DER)</span>
+              <span className="section-label">X.509 / CSR PEM INSPECTOR (ASN.1 DER)</span>
               <button
                 className="section-action-btn glass-interactive"
                 onClick={() => setX509Result(cryptoDevToolsService.inspectCertificate(x509Pem))}
@@ -874,7 +1266,10 @@ export const CryptoDevToolsView: React.FC<CryptoDevToolsViewProps> = () => {
             />
             {x509Result && (
               <div className="glass-panel" style={{ padding: 10, borderRadius: 8, fontSize: 11, fontFamily: 'monospace', display: 'flex', flexDirection: 'column', gap: 4 }}>
-                <div><strong>Valid PEM:</strong> {x509Result.isValid ? 'Yes' : 'No'} | <strong>Expired:</strong> {x509Result.isExpired ? 'Yes' : `No (${x509Result.daysRemaining}d left)`}</div>
+                {x509Result.warning && (
+                  <div style={{ color: '#FFD60A', fontFamily: 'var(--font-ui)', fontWeight: 600 }}>⚠ {x509Result.warning}</div>
+                )}
+                <div><strong>Valid PEM:</strong> {x509Result.isValid ? 'Yes' : 'No'} | <strong>Mode:</strong> {x509Result.parsedMode || 'der'} | <strong>Expired:</strong> {x509Result.isExpired ? 'Yes' : `No (${x509Result.daysRemaining}d left)`}</div>
                 <div><strong>Subject:</strong> {JSON.stringify(x509Result.subject)}</div>
                 <div><strong>Issuer:</strong> {JSON.stringify(x509Result.issuer)}</div>
                 <div><strong>Validity:</strong> {x509Result.validFrom} → {x509Result.validTo}</div>

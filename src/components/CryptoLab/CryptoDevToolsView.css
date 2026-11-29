@@ -9,6 +9,16 @@
   color: var(--text-primary);
   overflow: hidden;
   font-family: var(--font-ui);
+  --transition-fast: 150ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@keyframes cryptoSpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.crypto-devtools-root .animate-spin {
+  animation: cryptoSpin 0.9s linear infinite;
 }
 
 .crypto-devtools-root .crypto-subnav-strip {

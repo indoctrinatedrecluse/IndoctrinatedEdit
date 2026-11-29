@@ -1,18 +1,113 @@
 import React, { useState, useEffect } from 'react'
 import { motion } from 'framer-motion'
-import { Lock, KeyRound, Copy, Check, ShieldAlert, Sparkles, ArrowRight } from 'lucide-react'
+import { Lock, KeyRound, Copy, Check, ShieldAlert, Sparkles, ArrowRight, CheckCircle2 } from 'lucide-react'
 import { licenseService, LicenseInfo } from '../../services/licenseService'
 
 interface LockedExtensionViewProps {
   extensionName: string
   onOpenLicense?: () => void
   customDescription?: string
+  highlights?: string[]
 }
+
+const PRO_EXTENSION_HIGHLIGHTS: Array<{ match: RegExp; tagline: string; features: string[] }> = [
+  {
+    match: /mocklab/i,
+    tagline: 'Instant local HTTP mock server with live traffic capture & OpenAPI import',
+    features: [
+      'Real Node HTTP mock server on localhost with latency jitter & fault injection',
+      '1-click OpenAPI 3.x / Swagger import, Express stub & HAR traffic export',
+      'Dynamic request templating ({{req.params}}, {{req.query}}, {{req.body}}, {{$uuid}})',
+      'Live request/response waterfall with 1-click "Promote 404 to Mock Route"',
+    ],
+  },
+  {
+    match: /remote/i,
+    tagline: 'Full multi-protocol terminal, port tunneling & binary-safe file workstation',
+    features: [
+      'Interactive PTY-backed SSH shell with resize, Ctrl+C & live prompt support',
+      'SSH Local (-L), Remote (-R) & SOCKS5 (-D) port tunnel manager + ~/.ssh/config import',
+      'Binary-safe SFTP & FTP explorer with direct editor sync & remote file actions',
+      'Raw TCP/TLS socket inspector with certificate verification & SMTP mail diagnostics',
+    ],
+  },
+  {
+    match: /graphql|grpc/i,
+    tagline: 'Schema-driven GraphQL workbench & native gRPC unary/streaming client',
+    features: [
+      'Live __schema introspection explorer with click-to-insert field composition',
+      'Native .proto loader & server reflection with sample payload generator',
+      'Multi-operation selector, TLS/custom metadata & Apollo/urql/grpcurl code export',
+      'Server-streaming RPC inspector & GraphQL query prettifier',
+    ],
+  },
+  {
+    match: /svg/i,
+    tagline: 'Production vector optimizer, palette engine & multi-size app icon pack builder',
+    features: [
+      'Real DOM-based SVGO optimization with precision control & metadata stripping',
+      'True binary multi-size .ico favicon & PWA/Electron PNG pack generator',
+      'Dynamic palette extractor, multi-color swapper & `<symbol>` sprite sheet builder',
+      'React TSX, Vue 3 SFC, Svelte & CSS mask-image code generation + Bezier editor',
+    ],
+  },
+  {
+    match: /crypto/i,
+    tagline: 'Hardware-grade cryptography suite, live TLS probe & asymmetric JWT lab',
+    features: [
+      'Symmetric & asymmetric JWT signer/verifier (HS256/RS256/ES256) + JWK validator',
+      'Live remote SSL/TLS certificate chain & cipher inspector via Node TLS',
+      'Real AES-256-GCM encryption, PBKDF2/scrypt KDFs & local file checksum verifier',
+      'RFC 6238 TOTP 2FA generator with QR preview, ULID/UUID v7 & PEM/ASN.1 decoder',
+    ],
+  },
+  {
+    match: /docker|kubernetes|container/i,
+    tagline: 'Real-time Docker Engine & Kubernetes cluster control plane',
+    features: [
+      'Live streaming container & Pod logs (-f) plus interactive PTY shell attach',
+      'Editable Compose YAML runner (`docker compose -f - up -d`) & Dockerfile linter',
+      'Live `docker inspect`, volume disk usage (`system df`) & `kubectl top` telemetry',
+      'Kubeconfig context switcher, deployment scaling & multi-resource manifests',
+    ],
+  },
+  {
+    match: /websocket|socket|event/i,
+    tagline: 'Bidirectional WebSocket, SSE & raw TCP/TLS stream worklab',
+    features: [
+      'Live WebSocket, Server-Sent Events (SSE) & raw TCP/TLS socket clients',
+      'Built-in local WebSocket Echo/Mock server for offline client testing',
+      'Socket.IO & STOMP frame decoder, Hex/binary composer & exponential auto-reconnect',
+      'Stream search/direction filters, frame replay & NDJSON/JSON log export',
+    ],
+  },
+  {
+    match: /antigravity/i,
+    tagline: 'Native ACP v1 workstation for Google Pro, Ultra & Business agents',
+    features: [
+      'Direct unmodified `agy acp` stdio integration with file checkpoints & rollback',
+      '1-click CLI setup wizard, OAuth sign-in detection & custom executable locator',
+      'Real-time agent thought stream, plan checklist & guarded terminal execution',
+      'Automatic forwarding of configured MCP Studio tools into ACP sessions',
+    ],
+  },
+  {
+    match: /ai multi-model|ai assistant/i,
+    tagline: 'Multi-provider agentic coding workbench with workspace tools & checkpoints',
+    features: [
+      'Multi-thread model-agnostic conversations with Plan/Act modes & checkpoints',
+      'Multi-context @file/@folder/@git mentions, multimodal images & Markdown diffs',
+      'Batch multi-file diff review bar (Apply All / Revert All) & custom prompt templates',
+      'Unified AES-256-GCM API Key Vault with live provider health probes & MCP tools',
+    ],
+  },
+]
 
 export const LockedExtensionView: React.FC<LockedExtensionViewProps> = ({
   extensionName,
   onOpenLicense,
   customDescription,
+  highlights,
 }) => {
   const [licenseInfo, setLicenseInfo] = useState<LicenseInfo | null>(null)
   const [copiedHwid, setCopiedHwid] = useState<boolean>(false)
@@ -21,6 +116,9 @@ export const LockedExtensionView: React.FC<LockedExtensionViewProps> = ({
     licenseService.getInfo().then(setLicenseInfo)
     return licenseService.subscribe(setLicenseInfo)
   }, [])
+
+  const matchedShowcase = PRO_EXTENSION_HIGHLIGHTS.find((item) => item.match.test(extensionName))
+  const featureList = highlights && highlights.length > 0 ? highlights : matchedShowcase?.features || []
 
   const handleCopyHwid = () => {
     if (licenseInfo?.hwid) {
@@ -62,8 +160,24 @@ export const LockedExtensionView: React.FC<LockedExtensionViewProps> = ({
 
         <p className="locked-description">
           {customDescription ||
-            `${extensionName} is a licensed Pro extension. Continuous usage of this microservice is restricted while on a Trial License. Enter an Administrator, Developer, or Pro license key to unlock this feature instantly.`}
+            matchedShowcase?.tagline ||
+            `${extensionName} is a licensed Pro extension. Enter an Administrator, Developer, or Pro license key to unlock every capability instantly.`}
         </p>
+
+        {/* Pro Capabilities Showcase */}
+        {featureList.length > 0 && (
+          <div className="locked-features-showcase">
+            <div className="showcase-heading">Included in Pro License</div>
+            <ul className="showcase-list">
+              {featureList.map((feat, idx) => (
+                <li key={idx} className="showcase-item">
+                  <CheckCircle2 size={12} className="showcase-check" />
+                  <span>{feat}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
 
         {/* Action Button */}
         <div className="locked-actions-row">
@@ -73,7 +187,7 @@ export const LockedExtensionView: React.FC<LockedExtensionViewProps> = ({
             title="Open Software License dialog to enter key"
           >
             <KeyRound size={15} />
-            <span>Enter License Key</span>
+            <span>Enter License Key to Unlock</span>
             <ArrowRight size={14} className="arrow-icon" />
           </button>
         </div>
@@ -244,9 +358,54 @@ export const LockedExtensionView: React.FC<LockedExtensionViewProps> = ({
           font-size: 12px;
           line-height: 1.55;
           color: var(--text-secondary);
-          margin: 0 0 20px 0;
+          margin: 0 0 16px 0;
           position: relative;
           z-index: 1;
+        }
+
+        .locked-features-showcase {
+          width: 100%;
+          text-align: left;
+          padding: 12px 13px;
+          border-radius: var(--radius-md);
+          background: rgba(255, 255, 255, 0.035);
+          border: 1px solid rgba(255, 255, 255, 0.09);
+          margin-bottom: 18px;
+          position: relative;
+          z-index: 1;
+        }
+
+        .showcase-heading {
+          font-size: 10px;
+          font-weight: 700;
+          text-transform: uppercase;
+          letter-spacing: 0.6px;
+          color: #5ac8fa;
+          margin-bottom: 8px;
+        }
+
+        .showcase-list {
+          margin: 0;
+          padding: 0;
+          list-style: none;
+          display: flex;
+          flex-direction: column;
+          gap: 6px;
+        }
+
+        .showcase-item {
+          display: flex;
+          align-items: flex-start;
+          gap: 7px;
+          font-size: 11px;
+          line-height: 1.4;
+          color: rgba(245, 247, 255, 0.88);
+        }
+
+        .showcase-check {
+          color: #30d158;
+          flex-shrink: 0;
+          margin-top: 2px;
         }
 
         .locked-actions-row {

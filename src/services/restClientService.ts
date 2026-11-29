@@ -752,6 +752,7 @@ export class RestClientService {
       headers: {
         'content-type': 'application/json; charset=utf-8',
         'x-powered-by': 'IndoctrinatedEdit Specular Engine',
+        'x-mock-mode': 'virtual-test-endpoint',
       },
       data: mockData,
       rawText,

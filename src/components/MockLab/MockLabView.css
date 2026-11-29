@@ -184,6 +184,7 @@
 .mocklab-root .method-badge.get { background: rgba(48, 209, 88, 0.2); color: #30D158; }
 .mocklab-root .method-badge.post { background: rgba(10, 132, 255, 0.2); color: #64D2FF; }
 .mocklab-root .method-badge.put { background: rgba(255, 159, 10, 0.2); color: #FF9F0A; }
+.mocklab-root .method-badge.patch { background: rgba(191, 90, 242, 0.22); color: #E879F9; }
 .mocklab-root .method-badge.delete { background: rgba(255, 69, 58, 0.2); color: #FF453A; }
 
 .mocklab-root .status-tag,
@@ -195,7 +196,9 @@
   border-radius: 3px;
 }
 
+.mocklab-root .code-1xx { background: rgba(100, 210, 255, 0.15); color: #64D2FF; }
 .mocklab-root .code-2xx { background: rgba(48, 209, 88, 0.15); color: #30D158; }
+.mocklab-root .code-3xx { background: rgba(191, 90, 242, 0.16); color: #D8B4FE; }
 .mocklab-root .code-4xx { background: rgba(255, 159, 10, 0.15); color: #FF9F0A; }
 .mocklab-root .code-5xx { background: rgba(255, 69, 58, 0.15); color: #FF453A; }
 
@@ -239,12 +242,81 @@
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  flex: 1;
 }
 
 .mocklab-root .path-text {
   font-family: 'JetBrains Mono', monospace;
   font-weight: 600;
   color: #FFFFFF;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mocklab-root .form-input option,
+.mocklab-root .runner-select option,
+.mocklab-root .input-select option {
+  background: #141A2A;
+  color: #FFFFFF;
+}
+
+.mocklab-root .ml-two-col {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.mocklab-root .ml-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #CBD5E1;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.mocklab-root .ml-mini-btn:hover {
+  background: rgba(10, 132, 255, 0.18);
+  border-color: rgba(10, 132, 255, 0.45);
+  color: #FFFFFF;
+}
+
+.mocklab-root .ml-search-input {
+  width: 100%;
+  box-sizing: border-box;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 5px;
+  padding: 4px 8px;
+  color: #E2E8F0;
+  font-size: 11px;
+  outline: none;
+}
+
+.mocklab-root .ml-token-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 3px;
+}
+
+.mocklab-root .ml-token-pill {
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: rgba(90, 200, 250, 0.12);
+  border: 1px solid rgba(90, 200, 250, 0.25);
+  color: #7DD3FC;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 9.5px;
+  cursor: pointer;
 }
 
 .mocklab-root .del-btn {

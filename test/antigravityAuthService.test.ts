@@ -6,6 +6,8 @@ import {
   AntigravityAcpClient,
   detectAcpBinary,
   validateAcpCommand,
+  isAuthErrorText,
+  extractAuthUrl,
 } from '../electron/antigravity-acp-service'
 import { antigravityAcpService, DEFAULT_ACP_PROFILES } from '../src/services/antigravityAcpService'
 import { extensionRegistry } from '../src/extensions/extensionRegistry'
@@ -357,5 +359,150 @@ describe('Antigravity Official ACP Client & Studio Extension Tests', () => {
     expect(ext?.status).toBe('Active')
     expect(ext?.languages?.[0]?.id).toBe('python')
     expect(ext?.snippetsCount).toBeGreaterThan(0)
+  })
+
+  it('should accurately detect auth/login errors and extract OAuth URLs from CLI output', () => {
+    expect(isAuthErrorText('Authentication required: please sign in first')).toBe(true)
+    expect(isAuthErrorText('HTTP 401 unauthenticated')).toBe(true)
+    expect(isAuthErrorText('Not logged in. Run `agy login` or open https://accounts.google.com/o/oauth2/auth?client_id=123.')).toBe(true)
+    expect(isAuthErrorText('Syntax error in tsconfig.json')).toBe(false)
+
+    expect(
+      extractAuthUrl('Open https://accounts.google.com/o/oauth2/auth?code=abc123. to continue')
+    ).toBe('https://accounts.google.com/o/oauth2/auth?code=abc123')
+    expect(extractAuthUrl('No URL present')).toBeUndefined()
+  })
+
+  it('should transition to authenticating when session/new rejects with auth error even if authMethods is empty', async () => {
+    const authServerPath = path.join(tmpDir, 'mock-acp-no-methods.cjs')
+    fs.writeFileSync(
+      authServerPath,
+      `
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, authMethods: [] } }) + '\\n');
+  } else if (msg.method === 'session/new') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      error: { code: -32001, message: 'User not logged in. Visit https://accounts.google.com/signin to authenticate.' }
+    }) + '\\n');
+  }
+});
+`,
+      'utf8'
+    )
+
+    const status = await client.connect({
+      command: process.execPath,
+      args: [authServerPath],
+      cwd: tmpDir,
+    })
+
+    expect(status.state).toBe('authenticating')
+    expect(status.processAlive).toBe(true)
+    expect(status.authUrl).toBe('https://accounts.google.com/signin')
+    expect(status.lastError).toContain('not logged in')
+  })
+
+  it('should transition to authenticating when ACP server prints login stderr and exits early', async () => {
+    const crashAuthServerPath = path.join(tmpDir, 'mock-acp-stderr-exit.cjs')
+    fs.writeFileSync(
+      crashAuthServerPath,
+      `
+process.stderr.write('Error: Not logged in. Please sign in at https://antigravity.google/auth before starting acp.\\n');
+process.exit(1);
+`,
+      'utf8'
+    )
+
+    const status = await client.connect({
+      command: process.execPath,
+      args: [crashAuthServerPath],
+      cwd: tmpDir,
+    })
+
+    expect(status.state).toBe('authenticating')
+    expect(status.processAlive).toBe(false)
+    expect(status.authUrl).toBe('https://antigravity.google/auth')
+  })
+
+  it('should authenticate via ACP authenticate RPC and establish a ready session', async () => {
+    const rpcAuthPath = path.join(tmpDir, 'mock-acp-rpc-auth.cjs')
+    fs.writeFileSync(
+      rpcAuthPath,
+      `
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let authed = false;
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        authMethods: [{ id: 'oauth-personal', name: 'Google Personal' }]
+      }
+    }) + '\\n');
+  } else if (msg.method === 'authenticate') {
+    authed = true;
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\\n');
+  } else if (msg.method === 'session/new') {
+    if (!authed) {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        id: msg.id,
+        error: { code: -32001, message: 'Authentication required' }
+      }) + '\\n');
+    } else {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: { sessionId: 'sess_after_auth' }
+      }) + '\\n');
+    }
+  }
+});
+`,
+      'utf8'
+    )
+
+    const initial = await client.connect({
+      command: process.execPath,
+      args: [rpcAuthPath],
+      cwd: tmpDir,
+    })
+    expect(initial.state).toBe('authenticating')
+    expect(initial.processAlive).toBe(true)
+
+    const ready = await client.authenticate('oauth-personal')
+    expect(ready.state).toBe('ready')
+    expect(ready.sessionId).toBe('sess_after_auth')
+  })
+
+  it('should provide platform-specific manual CLI install commands and fallback dock wiring', () => {
+    expect(antigravityAcpService.getManualInstallCommand('agy', 'win32')).toBe(
+      'irm https://antigravity.google/cli/install.ps1 | iex'
+    )
+    expect(antigravityAcpService.getManualInstallCommand('agy', 'linux')).toBe(
+      'curl -fsSL https://antigravity.google/cli/install.sh | bash'
+    )
+    expect(antigravityAcpService.getManualInstallCommand('gemini', 'win32')).toBe(
+      'npm install -g @google/gemini-cli'
+    )
+
+    const rightPaneSrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/components/RightDock/RightAuxiliaryPane.tsx'),
+      'utf8'
+    )
+    expect(rightPaneSrc).toContain("onFallbackToAiChat={() => onSelectTab('ai')}")
+    expect(rightPaneSrc).toContain('onOpenAiKeyVault={onOpenAiKeyVault}')
   })
 })

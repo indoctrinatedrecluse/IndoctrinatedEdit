@@ -224,6 +224,50 @@
 .remote-protocol-studio-root .bm-tag.staging { background: rgba(255, 159, 10, 0.2); color: #FF9F0A; }
 .remote-protocol-studio-root .bm-tag.database { background: rgba(48, 209, 88, 0.2); color: #30D158; }
 .remote-protocol-studio-root .bm-tag.local { background: rgba(100, 210, 255, 0.2); color: #64D2FF; }
+.remote-protocol-studio-root .bm-tag.cloud { background: rgba(191, 90, 242, 0.22); color: #E879F9; }
+
+@keyframes spinIcon {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.remote-protocol-studio-root .spin-icon {
+  animation: spinIcon 1s linear infinite;
+}
+
+.remote-protocol-studio-root .ssh-mode-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.remote-protocol-studio-root .ssh-mode-pill {
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: rgba(235, 235, 245, 0.72);
+  cursor: pointer;
+}
+
+.remote-protocol-studio-root .ssh-mode-pill.active {
+  background: rgba(10, 132, 255, 0.22);
+  border-color: rgba(90, 200, 250, 0.45);
+  color: #FFFFFF;
+}
+
+.remote-protocol-studio-root .tls-info-banner {
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: rgba(48, 209, 88, 0.1);
+  border: 1px solid rgba(48, 209, 88, 0.28);
+  color: #A7F3D0;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.4;
+}
 
 .remote-protocol-studio-root .ssh-terminal-container {
   flex: 1;
@@ -462,8 +506,10 @@
 }
 
 .remote-protocol-studio-root .remote-edit-modal {
-  width: 650px;
-  height: 480px;
+  width: 92%;
+  max-width: 650px;
+  height: 82%;
+  max-height: 520px;
   background: rgba(14, 18, 30, 0.96);
   border: var(--specular-border);
   border-radius: 10px;

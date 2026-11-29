@@ -12,12 +12,17 @@ export interface MockEndpoint {
   path: string
   statusCode: number
   delayMs: number
+  latencyJitterMs?: number
+  errorRatePercent?: number
+  errorStatusCode?: number
   headers: Record<string, string>
   responseBody: string
   contentType: 'application/json' | 'text/plain' | 'text/html' | 'application/xml'
   isEnabled: boolean
   callCount: number
 }
+
+const STORAGE_KEY_ROUTES = 'indoctrinated:mocklab:routes_v1'
 
 export interface MockTrafficLog {
   id: string
@@ -160,6 +165,36 @@ class MockLabService {
 
   private listeners = new Set<() => void>()
 
+  constructor() {
+    this.loadFromStorage()
+  }
+
+  private loadFromStorage(): void {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const raw = localStorage.getItem(STORAGE_KEY_ROUTES)
+        if (raw) {
+          const parsed = JSON.parse(raw)
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            this.endpoints = parsed
+          }
+        }
+      }
+    } catch {
+      // ignore corrupted storage
+    }
+  }
+
+  private persistToStorage(): void {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(STORAGE_KEY_ROUTES, JSON.stringify(this.endpoints))
+      }
+    } catch {
+      // ignore quota error
+    }
+  }
+
   public subscribe(listener: () => void): () => void {
     this.listeners.add(listener)
     return () => {
@@ -172,6 +207,7 @@ class MockLabService {
   }
 
   private syncToElectron(): void {
+    this.persistToStorage()
     if (typeof window !== 'undefined' && window.electronAPI?.infra?.mockSync) {
       void window.electronAPI.infra.mockSync(this.endpoints)
     }
@@ -258,15 +294,20 @@ class MockLabService {
   public async sendLiveOrSimulatedRequest(
     method: HttpMethod,
     reqPath: string,
-    requestBody?: string
+    requestBody?: string,
+    requestHeaders?: Record<string, string>
   ): Promise<{ statusCode: number; headers: Record<string, string>; body: string; durationMs: number }> {
     const infra = typeof window !== 'undefined' ? (window as any).electronAPI?.infra : undefined
+    const mergedHeaders: Record<string, string> = {
+      ...(requestBody ? { 'Content-Type': 'application/json' } : {}),
+      ...(requestHeaders || {}),
+    }
     if (this.isServerRunning && infra?.httpRequest) {
       const normalized = reqPath.startsWith('/') ? reqPath : `/${reqPath}`
       const res = await infra.httpRequest({
         url: `http://127.0.0.1:${this.serverPort}${normalized}`,
         method,
-        headers: requestBody ? { 'Content-Type': 'application/json' } : {},
+        headers: mergedHeaders,
         body: requestBody,
       })
       if (res.status > 0) {
@@ -278,7 +319,7 @@ class MockLabService {
         }
       }
     }
-    return this.handleRequest(method, reqPath, {}, requestBody)
+    return this.handleRequest(method, reqPath, mergedHeaders, requestBody)
   }
 
   public toggleServer(running?: boolean): boolean {
@@ -351,6 +392,230 @@ class MockLabService {
     return true
   }
 
+  public duplicateEndpoint(id: string): MockEndpoint | undefined {
+    const src = this.endpoints.find((e) => e.id === id)
+    if (!src) return undefined
+    const copy = this.addEndpoint({
+      ...src,
+      name: `${src.name} (Copy)`,
+      path: `${src.path}-copy`,
+      headers: { ...(src.headers || {}) },
+    })
+    return copy
+  }
+
+  public promoteTrafficToRoute(log: MockTrafficLog): MockEndpoint {
+    const cleanPath = (log.url || '/').split('?')[0] || '/'
+    const isJson = log.responseBody?.trim().startsWith('{') || log.responseBody?.trim().startsWith('[')
+    return this.addEndpoint({
+      name: `Captured ${log.method} ${cleanPath}`,
+      method: log.method,
+      path: cleanPath,
+      statusCode: log.statusCode === 404 ? 200 : log.statusCode,
+      delayMs: 0,
+      headers: { 'Content-Type': isJson ? 'application/json' : 'text/plain', 'Access-Control-Allow-Origin': '*' },
+      responseBody:
+        log.statusCode === 404
+          ? JSON.stringify({ success: true, capturedFrom: cleanPath, timestamp: '{{timestamp}}' }, null, 2)
+          : log.responseBody || '{"ok":true}',
+      contentType: isJson ? 'application/json' : 'text/plain',
+      isEnabled: true,
+    })
+  }
+
+  /**
+   * Imports OpenAPI 3.x / Swagger 2.0 JSON into live mock routes with synthesized example payloads.
+   */
+  public importOpenApiSpec(rawSpec: string | Record<string, any>): { imported: number; error?: string } {
+    try {
+      const spec = typeof rawSpec === 'string' ? JSON.parse(rawSpec) : rawSpec
+      if (!spec || typeof spec !== 'object' || !spec.paths || typeof spec.paths !== 'object') {
+        return { imported: 0, error: 'Invalid OpenAPI spec: missing "paths" object.' }
+      }
+      const allowedMethods: HttpMethod[] = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']
+      let imported = 0
+      for (const [rawPath, pathItem] of Object.entries<any>(spec.paths)) {
+        if (!pathItem || typeof pathItem !== 'object') continue
+        const expressPath = rawPath.replace(/\{([^}]+)\}/g, ':$1')
+        for (const methodKey of Object.keys(pathItem)) {
+          const upper = methodKey.toUpperCase() as HttpMethod
+          if (!allowedMethods.includes(upper)) continue
+          const op = pathItem[methodKey]
+          const responses = op?.responses || {}
+          const successKey = Object.keys(responses).find((k) => /^2\d\d$/.test(k)) || Object.keys(responses)[0] || '200'
+          const statusNum = parseInt(successKey, 10) || 200
+          const respObj = responses[successKey] || {}
+          const appJson = respObj?.content?.['application/json']
+          let sampleBody = JSON.stringify({ success: true, endpoint: expressPath, id: '{{$uuid}}' }, null, 2)
+          if (appJson?.example) {
+            sampleBody = JSON.stringify(appJson.example, null, 2)
+          } else if (appJson?.examples && Object.values<any>(appJson.examples)[0]?.value !== undefined) {
+            sampleBody = JSON.stringify(Object.values<any>(appJson.examples)[0].value, null, 2)
+          } else if (appJson?.schema) {
+            sampleBody = JSON.stringify(this.synthesizeSchemaExample(appJson.schema, spec, 0), null, 2)
+          }
+
+          this.addEndpoint({
+            name: op?.summary || op?.operationId || `${upper} ${expressPath}`,
+            method: upper,
+            path: expressPath,
+            statusCode: statusNum,
+            delayMs: 50,
+            headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' },
+            responseBody: sampleBody,
+            contentType: 'application/json',
+            isEnabled: true,
+          })
+          imported++
+        }
+      }
+      if (imported === 0) {
+        return { imported: 0, error: 'OpenAPI spec parsed cleanly, but no GET/POST/PUT/PATCH/DELETE paths were found.' }
+      }
+      return { imported }
+    } catch (err: any) {
+      return { imported: 0, error: err?.message || 'Failed to parse OpenAPI JSON.' }
+    }
+  }
+
+  private synthesizeSchemaExample(schema: any, rootSpec: any, depth: number): any {
+    if (!schema || depth > 5) return {}
+    if (schema.$ref && typeof schema.$ref === 'string') {
+      const refName = schema.$ref.split('/').pop() || ''
+      const target = rootSpec?.components?.schemas?.[refName] || rootSpec?.definitions?.[refName]
+      if (target) return this.synthesizeSchemaExample(target, rootSpec, depth + 1)
+    }
+    if (schema.example !== undefined) return schema.example
+    if (schema.type === 'array') {
+      return [this.synthesizeSchemaExample(schema.items || { type: 'object' }, rootSpec, depth + 1)]
+    }
+    if (schema.type === 'object' || schema.properties) {
+      const obj: Record<string, any> = {}
+      for (const [k, prop] of Object.entries<any>(schema.properties || {})) {
+        obj[k] = this.synthesizeSchemaExample(prop, rootSpec, depth + 1)
+      }
+      return obj
+    }
+    if (schema.type === 'integer' || schema.type === 'number') return 42
+    if (schema.type === 'boolean') return true
+    if (schema.format === 'email') return '{{faker.email}}'
+    if (schema.format === 'date-time') return '{{timestamp}}'
+    if (schema.format === 'uuid') return '{{$uuid}}'
+    return schema.enum?.[0] ?? 'sample'
+  }
+
+  public exportAsOpenApiSpec(): string {
+    const paths: Record<string, Record<string, any>> = {}
+    for (const ep of this.endpoints) {
+      const oapiPath = ep.path.replace(/:([a-zA-Z0-9_]+)/g, '{$1}')
+      if (!paths[oapiPath]) paths[oapiPath] = {}
+      let example: any = ep.responseBody
+      try {
+        example = JSON.parse(ep.responseBody)
+      } catch {
+        // leave raw text example
+      }
+      paths[oapiPath][ep.method.toLowerCase()] = {
+        summary: ep.name,
+        responses: {
+          [String(ep.statusCode)]: {
+            description: `${ep.name} mock response`,
+            content: {
+              [ep.contentType || 'application/json']: { example },
+            },
+          },
+        },
+      }
+    }
+    return JSON.stringify(
+      {
+        openapi: '3.0.3',
+        info: { title: 'IndoctrinatedEdit MockLab Export', version: '1.0.0' },
+        servers: [{ url: `http://127.0.0.1:${this.serverPort}` }],
+        paths,
+      },
+      null,
+      2
+    )
+  }
+
+  public exportAsExpressCode(): string {
+    const lines = [
+      `import express from 'express';`,
+      `const app = express();`,
+      `app.use(express.json());`,
+      ``,
+    ]
+    for (const ep of this.endpoints.filter((e) => e.isEnabled)) {
+      const methodLower = ep.method.toLowerCase()
+      const delayLine = ep.delayMs > 0 ? `  await new Promise((r) => setTimeout(r, ${ep.delayMs}));\n` : ''
+      lines.push(
+        `app.${methodLower}(${JSON.stringify(ep.path)}, async (req, res) => {`,
+        `${delayLine}  res.status(${ep.statusCode}).type(${JSON.stringify(ep.contentType || 'application/json')}).send(${JSON.stringify(ep.responseBody)});`,
+        `});`,
+        ``
+      )
+    }
+    lines.push(`app.listen(${this.serverPort}, () => console.log('Mock server listening on http://127.0.0.1:${this.serverPort}'));`)
+    return lines.join('\n')
+  }
+
+  public exportTrafficAsHar(): string {
+    const har = {
+      log: {
+        version: '1.2',
+        creator: { name: 'IndoctrinatedEdit MockLab', version: '6.3.0' },
+        entries: this.trafficLogs.map((log) => ({
+          startedDateTime: new Date().toISOString(),
+          time: log.durationMs,
+          request: {
+            method: log.method,
+            url: `http://127.0.0.1:${this.serverPort}${log.url.startsWith('/') ? log.url : '/' + log.url}`,
+            httpVersion: 'HTTP/1.1',
+            headers: Object.entries(log.requestHeaders || {}).map(([name, value]) => ({ name, value })),
+            queryString: [],
+            headersSize: -1,
+            bodySize: log.requestBody ? log.requestBody.length : 0,
+            ...(log.requestBody ? { postData: { mimeType: 'application/json', text: log.requestBody } } : {}),
+          },
+          response: {
+            status: log.statusCode,
+            statusText: String(log.statusCode),
+            httpVersion: 'HTTP/1.1',
+            headers: [{ name: 'Content-Type', value: 'application/json' }],
+            content: {
+              size: (log.responseBody || '').length,
+              mimeType: 'application/json',
+              text: log.responseBody || '',
+            },
+            headersSize: -1,
+            bodySize: (log.responseBody || '').length,
+          },
+          cache: {},
+          timings: { send: 0, wait: log.durationMs, receive: 0 },
+        })),
+      },
+    }
+    return JSON.stringify(har, null, 2)
+  }
+
+  public toCurlCommand(
+    method: HttpMethod,
+    reqPath: string,
+    headers?: Record<string, string>,
+    body?: string
+  ): string {
+    const normalized = reqPath.startsWith('/') ? reqPath : `/${reqPath}`
+    const parts = [`curl -X ${method} "http://127.0.0.1:${this.serverPort}${normalized}"`]
+    for (const [k, v] of Object.entries(headers || {})) {
+      parts.push(`  -H "${k}: ${String(v).replace(/"/g, '\\"')}"`)
+    }
+    if (body && ['POST', 'PUT', 'PATCH'].includes(method)) {
+      parts.push(`  -d '${body.replace(/'/g, "'\\''")}'`)
+    }
+    return parts.join(' \\\n')
+  }
+
   public getTrafficLogs(): MockTrafficLog[] {
     return [...this.trafficLogs]
   }
@@ -381,9 +646,17 @@ class MockLabService {
     }
 
     const cleanPath = path.split('?')[0]
-    const matched = this.endpoints.find(
-      (ep) => ep.isEnabled && ep.method === method && (ep.path === cleanPath || this.matchDynamicRoute(ep.path, cleanPath))
-    )
+    let matchedParams: Record<string, string> = {}
+    const matched = this.endpoints.find((ep) => {
+      if (!ep.isEnabled || ep.method !== method) return false
+      if (ep.path === cleanPath) return true
+      const params = this.extractDynamicParams(ep.path, cleanPath)
+      if (params) {
+        matchedParams = params
+        return true
+      }
+      return false
+    })
 
     if (!matched) {
       const durationMs = Math.round(performance.now() - start)
@@ -400,13 +673,58 @@ class MockLabService {
       }
     }
 
-    // Delay simulation
-    if (matched.delayMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, matched.delayMs))
+    // Delay + jitter simulation
+    const jitter = matched.latencyJitterMs ? Math.floor(Math.random() * (matched.latencyJitterMs + 1)) : 0
+    const effectiveDelay = Math.max(0, (matched.delayMs || 0) + jitter)
+    if (effectiveDelay > 0) {
+      await new Promise((resolve) => setTimeout(resolve, effectiveDelay))
     }
 
     matched.callCount++
-    const expandedBody = this.expandDynamicTokens(matched.responseBody)
+
+    // Chaos / probabilistic fault injection
+    const faultPct = Math.max(0, Math.min(100, Number(matched.errorRatePercent) || 0))
+    if (faultPct > 0 && Math.random() * 100 < faultPct) {
+      const faultStatus = Number(matched.errorStatusCode) || 503
+      const faultBody = JSON.stringify({
+        error: 'MOCKLAB_CHAOS_FAULT',
+        message: `Injected simulated fault (${faultStatus}) at ${faultPct}% chaos rate`,
+      }, null, 2)
+      const durationMs = Math.round(performance.now() - start)
+      this.recordLog(method, path, matched.id, faultStatus, durationMs, requestHeaders, requestBody, faultBody)
+      return {
+        statusCode: faultStatus,
+        headers: { 'Content-Type': 'application/json', 'X-MockLab-Chaos': 'injected' },
+        body: faultBody,
+        durationMs,
+      }
+    }
+
+    const query: Record<string, string> = {}
+    const qIdx = path.indexOf('?')
+    if (qIdx >= 0) {
+      new URLSearchParams(path.slice(qIdx + 1)).forEach((v, k) => {
+        query[k] = v
+      })
+    }
+    let parsedBody: Record<string, any> | null = null
+    if (requestBody) {
+      try {
+        parsedBody = JSON.parse(requestBody)
+      } catch {
+        parsedBody = null
+      }
+    }
+    const normalizedHeaders = Object.fromEntries(
+      Object.entries(requestHeaders || {}).map(([k, v]) => [k.toLowerCase(), String(v)])
+    )
+
+    const expandedBody = this.expandDynamicTokens(matched.responseBody, {
+      params: matchedParams,
+      query,
+      headers: normalizedHeaders,
+      bodyJson: parsedBody,
+    })
     const durationMs = Math.round(performance.now() - start)
 
     this.recordLog(method, path, matched.id, matched.statusCode, durationMs, requestHeaders, requestBody, expandedBody)
@@ -419,21 +737,55 @@ class MockLabService {
     }
   }
 
-  private matchDynamicRoute(routePattern: string, actualPath: string): boolean {
+  private extractDynamicParams(routePattern: string, actualPath: string): Record<string, string> | null {
     const routeParts = routePattern.split('/').filter(Boolean)
     const actualParts = actualPath.split('/').filter(Boolean)
-    if (routeParts.length !== actualParts.length) return false
-
-    return routeParts.every((part, idx) => part.startsWith(':') || part === actualParts[idx])
+    if (routeParts.length !== actualParts.length) return null
+    const params: Record<string, string> = {}
+    for (let i = 0; i < routeParts.length; i++) {
+      if (routeParts[i].startsWith(':')) {
+        params[routeParts[i].slice(1)] = decodeURIComponent(actualParts[i])
+      } else if (routeParts[i] !== actualParts[i]) {
+        return null
+      }
+    }
+    return params
   }
 
-  private expandDynamicTokens(template: string): string {
-    return template
+  private expandDynamicTokens(
+    template: string,
+    ctx: {
+      params?: Record<string, string>
+      query?: Record<string, string>
+      headers?: Record<string, string>
+      bodyJson?: Record<string, any> | null
+    } = {}
+  ): string {
+    let out = template || ''
+    for (const [k, v] of Object.entries(ctx.params || {})) {
+      out = out.replace(new RegExp(`\\{\\{\\s*(?:(?:req\\.)?params\\.)?${k}\\s*\\}\\}`, 'g'), v)
+    }
+    out = out.replace(/\{\{\s*req\.query\.([a-zA-Z0-9_.-]+)\s*\}\}/g, (_, key) => ctx.query?.[key] ?? '')
+    out = out.replace(/\{\{\s*req\.headers\.([a-zA-Z0-9_-]+)\s*\}\}/gi, (_, key) => ctx.headers?.[key.toLowerCase()] ?? '')
+    out = out.replace(/\{\{\s*req\.body\.([a-zA-Z0-9_.-]+)\s*\}\}/g, (_, pathKey) => {
+      if (!ctx.bodyJson || typeof ctx.bodyJson !== 'object') return ''
+      const val = pathKey.split('.').reduce((acc: any, part: string) => (acc && acc[part] !== undefined ? acc[part] : undefined), ctx.bodyJson)
+      return val === undefined ? '' : typeof val === 'object' ? JSON.stringify(val) : String(val)
+    })
+
+    const names = ['Alex Mercer', 'Elena Vance', 'Marcus Reed', 'Sarah Connor', 'Devon Miles']
+    return out
+      .replace(/\{\{\s*(?:\$uuid|faker\.uuid)\s*\}\}/g, () =>
+        typeof crypto !== 'undefined' && crypto.randomUUID
+          ? crypto.randomUUID()
+          : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+              const r = (Math.random() * 16) | 0
+              return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16)
+            })
+      )
+      .replace(/\{\{\s*\$randomInt\s*\}\}/g, () => String(Math.floor(Math.random() * 10000)))
       .replace(/\{\{faker\.id\}\}/g, () => Math.floor(Math.random() * 90000 + 10000).toString())
-      .replace(/\{\{faker\.name\}\}/g, () => {
-        const names = ['Alex Mercer', 'Elena Vance', 'Marcus Reed', 'Sarah Connor', 'Devon Miles']
-        return names[Math.floor(Math.random() * names.length)]
-      })
+      .replace(/\{\{faker\.name\}\}/g, () => names[Math.floor(Math.random() * names.length)])
       .replace(/\{\{faker\.email\}\}/g, () => `user_${Math.floor(Math.random() * 900)}@indoctrinated.io`)
       .replace(/\{\{timestamp\}\}/g, () => new Date().toISOString())
       .replace(/\{\{faker\.price\}\}/g, () => (Math.random() * 200 + 10).toFixed(2))

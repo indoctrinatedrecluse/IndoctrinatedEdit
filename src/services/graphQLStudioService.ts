@@ -144,11 +144,58 @@ class GraphQLStudioService {
     return this.defaultEndpoint
   }
 
+  public extractOperationNames(query: string): string[] {
+    const names: string[] = []
+    const re = /\b(?:query|mutation|subscription)\s+([A-Za-z_][A-Za-z0-9_]*)/g
+    let m: RegExpExecArray | null
+    while ((m = re.exec(query || '')) !== null) {
+      if (!names.includes(m[1])) names.push(m[1])
+    }
+    return names
+  }
+
+  public prettifyQuery(query: string): string {
+    const tokens = (query || '')
+      .replace(/\s*\{/g, ' {\n')
+      .replace(/\s*\}/g, '\n}\n')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+    let indent = 0
+    const out: string[] = []
+    for (const line of tokens) {
+      if (line.startsWith('}')) indent = Math.max(0, indent - 1)
+      out.push(`${'  '.repeat(indent)}${line}`)
+      if (line.endsWith('{')) indent++
+    }
+    return out.join('\n')
+  }
+
+  public exportSchemaSdl(types: GraphQLType[]): string {
+    return (types || [])
+      .map((t) => {
+        if (t.kind === 'ENUM') {
+          const vals = (t.fields || []).map((f) => `  ${f.name}`).join('\n')
+          return `enum ${t.name} {\n${vals}\n}`
+        }
+        const kw = t.kind === 'INPUT_OBJECT' ? 'input' : t.kind === 'INTERFACE' ? 'interface' : 'type'
+        const fields = (t.fields || [])
+          .map((f) => {
+            const argsStr = f.args && f.args.length > 0 ? `(${f.args.map((a) => `${a.name}: ${a.type}`).join(', ')})` : ''
+            return `  ${f.name}${argsStr}: ${f.type}`
+          })
+          .join('\n')
+        return `${kw} ${t.name} {\n${fields}\n}`
+      })
+      .join('\n\n')
+  }
+
   public async executeQuery(
     endpoint: string,
     query: string,
     variablesJson = '{}',
-    headers: Record<string, string> = {}
+    headers: Record<string, string> = {},
+    operationName?: string
   ): Promise<GraphQLQueryExecutionResult> {
     const start = performance.now()
 
@@ -172,7 +219,11 @@ class GraphQLStudioService {
         Accept: 'application/json',
         ...headers,
       }
-      const reqBody = JSON.stringify({ query, variables: parsedVars })
+      const payload: Record<string, any> = { query, variables: parsedVars }
+      if (operationName?.trim()) {
+        payload.operationName = operationName.trim()
+      }
+      const reqBody = JSON.stringify(payload)
 
       // Prefer CORS-free Electron main-process HTTP proxy when available
       if (typeof window !== 'undefined' && window.electronAPI?.infra?.httpRequest) {
@@ -243,17 +294,29 @@ class GraphQLStudioService {
             statusCode: response.status,
           }
         }
-      } catch {
-        // Fallback offline schema resolver only when endpoint is unreachable in browser preview/tests
+      } catch (err: any) {
         const durationMs = Math.round(performance.now() - start)
-        const simulatedData = this.resolveSimulatedQuery(query)
-        const sizeBytes = new Blob([JSON.stringify(simulatedData)]).size
+        const isLocalSandbox =
+          endpoint === '/graphql' ||
+          endpoint.startsWith('mock://') ||
+          /^https?:\/\/(?:localhost|127\.0\.0\.1):5173\/graphql/i.test(endpoint)
+
+        if (isLocalSandbox) {
+          const simulatedData = this.resolveSimulatedQuery(query)
+          const sizeBytes = new Blob([JSON.stringify(simulatedData)]).size
+          return {
+            data: simulatedData,
+            durationMs,
+            sizeBytes,
+            statusCode: 200,
+          }
+        }
 
         return {
-          data: simulatedData,
+          errors: [{ message: err?.message || `Failed to reach GraphQL endpoint: ${endpoint}` }],
           durationMs,
-          sizeBytes,
-          statusCode: 200,
+          sizeBytes: 0,
+          statusCode: 0,
         }
       } finally {
         clearTimeout(timeoutId)
@@ -319,9 +382,8 @@ class GraphQLStudioService {
         const hasFields = Array.isArray(t.fields) && t.fields.length > 0
         const hasInputFields = Array.isArray(t.inputFields) && t.inputFields.length > 0
         const hasEnums = Array.isArray(t.enumValues) && t.enumValues.length > 0
-        return hasFields || hasInputFields || hasEnums
+        return hasFields || hasInputFields || hasEnums || t.kind === 'SCALAR' || t.kind === 'UNION'
       })
-      .slice(0, 80)
       .map((t: any) => {
         let fields: GraphQLField[] = []
         if (Array.isArray(t.fields) && t.fields.length > 0) {
@@ -384,6 +446,24 @@ class GraphQLStudioService {
     return window.electronAPI.infra.grpcInvoke(options)
   }
 
+  public exportGrpcCode(
+    protoPath: string,
+    address: string,
+    serviceName: string,
+    methodName: string,
+    payloadJson = '{}',
+    useTls = false,
+    format: 'grpcurl' | 'node' = 'grpcurl'
+  ): string {
+    if (format === 'grpcurl') {
+      const tlsFlag = useTls ? '' : '-plaintext '
+      const importFlag = protoPath ? `-proto "${protoPath}" ` : ''
+      const cleanPayload = payloadJson.replace(/\s+/g, ' ').trim() || '{}'
+      return `grpcurl ${tlsFlag}${importFlag}-d '${cleanPayload.replace(/'/g, "'\\''")}' ${address} ${serviceName}/${methodName}`
+    }
+    return `import * as grpc from '@grpc/grpc-js'\nimport * as protoLoader from '@grpc/proto-loader'\n\nconst pkgDef = await protoLoader.load(${JSON.stringify(protoPath || 'service.proto')})\nconst loaded: any = grpc.loadPackageDefinition(pkgDef)\nconst ServiceCtor = ${JSON.stringify(serviceName)}.split('.').reduce((acc: any, p: string) => acc?.[p], loaded)\nconst client = new ServiceCtor(${JSON.stringify(address)}, ${useTls ? 'grpc.credentials.createSsl()' : 'grpc.credentials.createInsecure()'})\nclient[${JSON.stringify(methodName)}](${payloadJson || '{}'}, (err: any, res: any) => {\n  if (err) console.error(err)\n  else console.log(res)\n})\n`
+  }
+
   public exportCode(
     query: string,
     language: 'apollo' | 'urql' | 'fetch' | 'curl' | 'typescript',
@@ -400,14 +480,17 @@ class GraphQLStudioService {
     }
     const mergedHeaders: Record<string, string> = { 'Content-Type': 'application/json', ...headers }
     const hasVars = Object.keys(parsedVars).length > 0
-    const opMatch = query.match(/(?:query|mutation|subscription)\s+([A-Za-z0-9_]+)/)
-    const opName = opMatch ? opMatch[1] : 'WorkspaceOperation'
+    const opMatch = query.match(/(query|mutation|subscription)\s+([A-Za-z0-9_]+)/)
+    const rawKind = opMatch ? opMatch[1] : /^\s*mutation\b/i.test(query) ? 'mutation' : /^\s*subscription\b/i.test(query) ? 'subscription' : 'query'
+    const opName = opMatch ? opMatch[2] : 'WorkspaceOperation'
+    const apolloHook = rawKind === 'mutation' ? 'useMutation' : rawKind === 'subscription' ? 'useSubscription' : 'useQuery'
+    const urqlHook = rawKind === 'mutation' ? 'useMutation' : rawKind === 'subscription' ? 'useSubscription' : 'useQuery'
 
     switch (language) {
       case 'apollo':
-        return `import { gql, useQuery } from '@apollo/client'\n\nexport const ${opName.toUpperCase()}_DOC = gql\`\n${query.trim()}\n\`\n\nexport function use${opName}() {\n  return useQuery(${opName.toUpperCase()}_DOC${hasVars ? `, {\n    variables: ${JSON.stringify(parsedVars, null, 2).replace(/\n/g, '\n    ')},\n  }` : ''})\n}\n`
+        return `import { gql, ${apolloHook} } from '@apollo/client'\n\nexport const ${opName.toUpperCase()}_DOC = gql\`\n${query.trim()}\n\`\n\nexport function use${opName}() {\n  return ${apolloHook}(${opName.toUpperCase()}_DOC${hasVars ? `, {\n    variables: ${JSON.stringify(parsedVars, null, 2).replace(/\n/g, '\n    ')},\n  }` : ''})\n}\n`
       case 'urql':
-        return `import { useQuery } from 'urql'\n\nconst query = \`\n${query.trim()}\n\`\n\nexport function use${opName}() {\n  return useQuery({ query${hasVars ? `, variables: ${JSON.stringify(parsedVars)}` : ''} })\n}\n`
+        return `import { ${urqlHook} } from 'urql'\n\nconst ${rawKind}Doc = \`\n${query.trim()}\n\`\n\nexport function use${opName}() {\n  return ${urqlHook}(${rawKind === 'mutation' ? `${rawKind}Doc` : `{ query: ${rawKind}Doc${hasVars ? `, variables: ${JSON.stringify(parsedVars)}` : ''} }`})\n}\n`
       case 'fetch':
         return `// Native Fetch API GraphQL Request\nconst response = await fetch('${endpointUrl}', {\n  method: 'POST',\n  headers: ${JSON.stringify(mergedHeaders, null, 2).replace(/\n/g, '\n  ')},\n  body: JSON.stringify({\n    query: \`${query.trim()}\`,${hasVars ? `\n    variables: ${JSON.stringify(parsedVars)},` : ''}\n  })\n})\nconst { data, errors } = await response.json()\n`
       case 'curl': {

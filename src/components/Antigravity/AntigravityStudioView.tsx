@@ -32,6 +32,8 @@ import {
   History,
   RotateCcw,
   FileText,
+  FolderSearch,
+  Bot,
 } from 'lucide-react'
 import { AntigravityIcon } from '../Brand/AntigravityIcon'
 import { antigravityAcpService, DEFAULT_ACP_PROFILES } from '../../services/antigravityAcpService'
@@ -61,6 +63,8 @@ export interface AntigravityStudioViewProps {
   onReplaceSelection?: (code: string) => void
   onOpenFile?: (filePath: string, line?: number, column?: number) => void
   onApplyFileEdit?: (filePath: string, newContent: string) => Promise<boolean>
+  onFallbackToAiChat?: () => void
+  onOpenAiKeyVault?: () => void
   onClose?: () => void
 }
 
@@ -110,6 +114,8 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
   onReplaceSelection,
   onOpenFile,
   onApplyFileEdit,
+  onFallbackToAiChat,
+  onOpenAiKeyVault,
   onClose,
 }) => {
   const [status, setStatus] = useState<AcpStatusInfo>(() => antigravityAcpService.getStatus())
@@ -155,6 +161,7 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
   // UI Drawers & Expandables
   const [showSettingsDrawer, setShowSettingsDrawer] = useState(false)
   const [showLogsDrawer, setShowLogsDrawer] = useState(false)
+  const [showManualInstall, setShowManualInstall] = useState(false)
   const [logs, setLogs] = useState<string[]>([])
   const [expandedThoughts, setExpandedThoughts] = useState<Record<string, boolean>>({})
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({})
@@ -168,6 +175,7 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
   const onApplyFileEditRef = useRef(onApplyFileEdit)
   onApplyFileEditRef.current = onApplyFileEdit
 
+  const isElectronApp = antigravityAcpService.isElectronAvailable()
   const isConnected = status.state === 'ready' && Boolean(status.sessionId)
   const isBusyConnecting = status.state === 'connecting' || status.state === 'detecting'
 
@@ -347,24 +355,55 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
     setInstallLogs([])
     setIsInstalling(true)
     try {
-      const res = await antigravityAcpService.installCli()
+      const res = await antigravityAcpService.installCli(profile.command)
       if (res.success && res.binary?.installed) {
         await antigravityAcpService.connect(workspaceRoot)
-      } else if (res.error) {
-        setActionError(res.error)
+      } else {
+        setShowManualInstall(true)
+        if (res.error) setActionError(res.error)
       }
     } catch (err: any) {
-      setActionError(err?.message || 'Automatic installation failed.')
+      setShowManualInstall(true)
+      setActionError(err?.message || 'Automatic installation failed. Try the manual terminal command below.')
     } finally {
       setIsInstalling(false)
     }
-  }, [workspaceRoot])
+  }, [profile.command, workspaceRoot])
+
+  const handleBrowseExecutable = useCallback(async () => {
+    setActionError(null)
+    try {
+      const selected = await antigravityAcpService.selectExecutable()
+      if (!selected) return
+      const updated: AcpAgentProfile = {
+        ...profile,
+        id: profile.id === 'gemini-cli' ? 'gemini-cli' : 'custom',
+        command: selected,
+        args: customArgs.trim().split(/\s+/).filter(Boolean),
+      }
+      setProfile(updated)
+      setCustomCmd(selected)
+      antigravityAcpService.saveProfile(updated)
+      const det = await antigravityAcpService.detectCli(selected)
+      if (det.installed) {
+        await antigravityAcpService.connect(workspaceRoot)
+      } else if (det.error) {
+        setActionError(det.error)
+      }
+    } catch (err: any) {
+      setActionError(err?.message || 'Failed to browse or detect ACP executable.')
+    }
+  }, [customArgs, profile, workspaceRoot])
 
   const handleConnect = useCallback(async () => {
     setActionError(null)
-    const next = await antigravityAcpService.connect(workspaceRoot)
-    if (next.state === 'error' && next.lastError) {
-      setActionError(next.lastError)
+    try {
+      const next = await antigravityAcpService.connect(workspaceRoot)
+      if (next.state === 'error' && next.lastError) {
+        setActionError(next.lastError)
+      }
+    } catch (err: any) {
+      setActionError(err?.message || 'Failed to connect to ACP backend.')
     }
   }, [workspaceRoot])
 
@@ -374,7 +413,11 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
     setIsStreaming(false)
     activeAssistantIdRef.current = null
     rulesInjectedRef.current = false
-    await antigravityAcpService.disconnect()
+    try {
+      await antigravityAcpService.disconnect()
+    } catch (err: any) {
+      setActionError(err?.message || 'Disconnect encountered an error.')
+    }
   }, [])
 
   const handleAuthenticate = useCallback(async (methodId: string) => {
@@ -404,13 +447,17 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
   }, [isConnected, workspaceRoot])
 
   const handleRollbackCheckpoint = async (checkpointId: string) => {
-    await AiCheckpointService.rollbackCheckpoint(checkpointId, async (filePath, content) => {
-      if (onApplyFileEdit) return await onApplyFileEdit(filePath, content)
-      if (typeof window !== 'undefined' && window.electronAPI?.saveFile) {
-        return await window.electronAPI.saveFile(filePath, content)
-      }
-      return false
-    })
+    try {
+      await AiCheckpointService.rollbackCheckpoint(checkpointId, async (filePath, content) => {
+        if (onApplyFileEdit) return await onApplyFileEdit(filePath, content)
+        if (typeof window !== 'undefined' && window.electronAPI?.saveFile) {
+          return await window.electronAPI.saveFile(filePath, content)
+        }
+        return false
+      })
+    } catch (err: any) {
+      setActionError(err?.message || 'Rollback failed.')
+    }
   }
 
   const handleSelectPreset = (presetId: AcpAgentPresetId) => {
@@ -419,7 +466,7 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
     setCustomCmd(found.command)
     setCustomArgs(found.args.join(' '))
     antigravityAcpService.saveProfile(found)
-    void antigravityAcpService.detectCli(found.command)
+    void antigravityAcpService.detectCli(found.command).catch(() => {})
   }
 
   const handleSaveCustomProfile = async () => {
@@ -430,13 +477,21 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
     }
     setProfile(updated)
     antigravityAcpService.saveProfile(updated)
-    await antigravityAcpService.detectCli(updated.command)
+    try {
+      await antigravityAcpService.detectCli(updated.command)
+    } catch (err: any) {
+      setActionError(err?.message || 'Failed to detect custom ACP command.')
+    }
     setShowSettingsDrawer(false)
   }
 
   const handleResolvePermission = async (requestId: string | number, optionId: string | null) => {
     setPendingPermissions((prev) => prev.filter((p) => p.requestId !== requestId))
-    await antigravityAcpService.respondPermission(requestId, optionId)
+    try {
+      await antigravityAcpService.respondPermission(requestId, optionId)
+    } catch (err: any) {
+      setActionError(err?.message || 'Failed to respond to permission request.')
+    }
   }
 
   const handleSendPrompt = async () => {
@@ -896,9 +951,15 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
             <span className="ag-resolved-path" title={status.binary.resolvedPath || ''}>
               {status.binary.resolvedPath ? `Path: ${status.binary.resolvedPath}` : 'Not detected on PATH'}
             </span>
-            <button className="ag-btn-primary sm glass-interactive" onClick={handleSaveCustomProfile}>
-              Save &amp; Re-scan
-            </button>
+            <div style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
+              <button className="ag-btn-secondary sm glass-interactive" onClick={() => void handleBrowseExecutable()}>
+                <FolderSearch size={11} />
+                <span>Browse…</span>
+              </button>
+              <button className="ag-btn-primary sm glass-interactive" onClick={handleSaveCustomProfile}>
+                Save &amp; Re-scan
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -933,7 +994,7 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
         </div>
       )}
 
-      {/* Main Canvas: Onboarding / Auto-Install / Auth OR Live ACP Agent Chat */}
+      {/* Main Canvas: Onboarding / Auto-Install / Auth / Fallback OR Live ACP Agent Chat */}
       {!isConnected ? (
         <div className="ag-onboarding custom-scrollbar">
           <div className="ag-hero-card glass-card">
@@ -947,27 +1008,76 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
               <code>agy acp</code> protocol — full file read/write, terminal commands, MCP tools, and zero API keys.
             </p>
 
-            {/* Authentication Required State */}
-            {status.state === 'authenticating' ? (
+            {/* Non-Electron Web Preview Fallback */}
+            {!isElectronApp ? (
+              <div className="ag-install-box">
+                <div className="ag-missing-pill">
+                  <ShieldAlert size={13} />
+                  <span>Desktop App Required for Local CLI Stdio</span>
+                </div>
+                <p className="ag-auth-desc">
+                  Spawning local <code>{profile.command}</code> ACP processes requires running IndoctrinatedEdit as the Electron desktop app. You can continue using IndoctrinatedEdit&apos;s Built-in AI Chat with your API keys or local Ollama right away.
+                </p>
+                <div className="ag-install-actions">
+                  {onFallbackToAiChat && (
+                    <button
+                      className="ag-btn-primary full glass-interactive"
+                      onClick={onFallbackToAiChat}
+                    >
+                      <Bot size={14} />
+                      <span>Switch to Built-in AI Chat</span>
+                    </button>
+                  )}
+                  {onOpenAiKeyVault && (
+                    <button
+                      className="ag-btn-secondary full glass-interactive"
+                      onClick={onOpenAiKeyVault}
+                    >
+                      <KeyRound size={13} />
+                      <span>Open AI Key &amp; Endpoint Vault</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : status.state === 'authenticating' ? (
+              /* Authentication Required State */
               <div className="ag-auth-box">
                 <div className="ag-auth-title">
                   <KeyRound size={13} />
-                  <span>Authenticate with Google Antigravity</span>
+                  <span>Sign In Required for Google Antigravity</span>
                 </div>
-                <p className="ag-auth-desc">
-                  Sign in with your Google Pro/Ultra or Business account using the official <code>{profile.command}</code> CLI:
-                </p>
+                <ol className="ag-steps-list">
+                  <li>
+                    Click an authentication method below or <strong>Sign In in Terminal</strong> to open Google OAuth.
+                  </li>
+                  <li>
+                    Finish signing in with your Google Pro/Ultra or Business account in your browser.
+                  </li>
+                  <li>
+                    Click <strong>Verify &amp; Connect</strong> below once sign-in completes.
+                  </li>
+                </ol>
                 <div className="ag-auth-buttons">
-                  {status.authMethods?.map((m) => (
+                  {status.processAlive !== false &&
+                    status.authMethods?.map((m) => (
+                      <button
+                        key={m.id}
+                        className="ag-btn-primary full glass-interactive"
+                        onClick={() => handleAuthenticate(m.id)}
+                      >
+                        <Sparkles size={13} />
+                        <span>{m.name || m.id}</span>
+                      </button>
+                    ))}
+                  {status.authUrl && (
                     <button
-                      key={m.id}
-                      className="ag-btn-primary glass-interactive"
-                      onClick={() => handleAuthenticate(m.id)}
+                      className="ag-btn-primary full glass-interactive"
+                      onClick={() => void antigravityAcpService.openExternalUrl(status.authUrl!)}
                     >
-                      <Sparkles size={13} />
-                      <span>{m.name || m.id}</span>
+                      <ExternalLink size={13} />
+                      <span>Open Sign-In URL in Browser</span>
                     </button>
-                  ))}
+                  )}
                   <button
                     className="ag-btn-secondary glass-interactive"
                     onClick={() => void antigravityAcpService.launchCliLogin(profile.command)}
@@ -975,9 +1085,27 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
                     <Terminal size={13} />
                     <span>Sign In in Terminal</span>
                   </button>
+                  <button
+                    className="ag-btn-primary glass-interactive"
+                    onClick={handleConnect}
+                    disabled={isBusyConnecting}
+                  >
+                    {isBusyConnecting ? (
+                      <>
+                        <Loader2 size={13} className="ag-spin" />
+                        <span>Connecting…</span>
+                      </>
+                    ) : (
+                      <>
+                        <RefreshCw size={13} />
+                        <span>Verify &amp; Connect</span>
+                      </>
+                    )}
+                  </button>
                 </div>
               </div>
             ) : status.binary.installed ? (
+              /* Installed, Ready to Connect */
               <div className="ag-ready-connect">
                 <div className="ag-detected-pill">
                   <CheckCircle2 size={13} />
@@ -1011,27 +1139,71 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
                     <KeyRound size={13} />
                     <span>Sign In / Switch Google Account in Terminal</span>
                   </button>
+                  <button
+                    className="ag-btn-secondary glass-interactive"
+                    onClick={() => void handleBrowseExecutable()}
+                  >
+                    <FolderSearch size={13} />
+                    <span>Locate Another Binary…</span>
+                  </button>
+                  <button
+                    className="ag-btn-secondary glass-interactive"
+                    onClick={() => toggleDrawer('settings')}
+                  >
+                    <Sliders size={13} />
+                    <span>Configure</span>
+                  </button>
                 </div>
               </div>
             ) : (
+              /* Not Installed — Guided Setup & 1-Click Installer */
               <div className="ag-install-box">
                 <div className="ag-missing-pill">
                   <ShieldAlert size={13} />
-                  <span>Official <code>{profile.command}</code> CLI not detected yet</span>
+                  <span>
+                    {profile.command === 'gemini'
+                      ? 'Gemini CLI not detected yet'
+                      : `Official ${profile.command} CLI not detected yet`}
+                  </span>
                 </div>
                 <ol className="ag-steps-list">
-                  <li>
-                    Click <strong>Install Antigravity CLI</strong> below to install Google&apos;s official <code>agy</code> binary automatically.
-                  </li>
-                  <li>
-                    Sign in once with your Google Pro/Ultra or Business account.
-                  </li>
-                  <li>
-                    IndoctrinatedEdit will connect over <code>agy acp</code> automatically.
-                  </li>
+                  {profile.command === 'gemini' ? (
+                    <>
+                      <li>
+                        Click <strong>Install Gemini CLI (1-Click)</strong> below or run <code>npm install -g @google/gemini-cli</code>.
+                      </li>
+                      <li>
+                        Sign in once in your terminal with your Google account.
+                      </li>
+                      <li>
+                        IndoctrinatedEdit will connect over <code>gemini --experimental-acp</code> automatically.
+                      </li>
+                    </>
+                  ) : profile.command === 'agy' ? (
+                    <>
+                      <li>
+                        Click <strong>Install Antigravity CLI</strong> below to install Google&apos;s official <code>agy</code> binary automatically (or use the manual terminal command).
+                      </li>
+                      <li>
+                        Sign in once with your Google Pro/Ultra or Business account.
+                      </li>
+                      <li>
+                        IndoctrinatedEdit will connect over <code>agy acp</code> automatically.
+                      </li>
+                    </>
+                  ) : (
+                    <>
+                      <li>
+                        Click <strong>Locate Executable…</strong> to point IndoctrinatedEdit directly to your <code>{profile.command}</code> binary.
+                      </li>
+                      <li>
+                        Verify your CLI is authenticated and supports ACP v1 stdio.
+                      </li>
+                    </>
+                  )}
                 </ol>
                 <div className="ag-install-actions">
-                  {profile.command === 'agy' && (
+                  {(profile.command === 'agy' || profile.command === 'gemini') && (
                     <button
                       className="ag-btn-primary full glass-interactive"
                       onClick={() => void handleInstallCli()}
@@ -1040,16 +1212,33 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
                       {isInstalling ? (
                         <>
                           <Loader2 size={14} className="ag-spin" />
-                          <span>Installing Official agy CLI…</span>
+                          <span>
+                            {profile.command === 'gemini'
+                              ? 'Installing Gemini CLI…'
+                              : 'Installing Official agy CLI…'}
+                          </span>
                         </>
                       ) : (
                         <>
                           <Download size={14} />
-                          <span>Install Antigravity CLI (1-Click)</span>
+                          <span>
+                            {profile.command === 'gemini'
+                              ? 'Install Gemini CLI (1-Click)'
+                              : 'Install Antigravity CLI (1-Click)'}
+                          </span>
                         </>
                       )}
                     </button>
                   )}
+                  <button
+                    className="ag-btn-secondary glass-interactive"
+                    onClick={() => void handleBrowseExecutable()}
+                    disabled={isInstalling}
+                    title="Browse for an existing agy or ACP CLI executable on disk"
+                  >
+                    <FolderSearch size={13} />
+                    <span>Locate Executable…</span>
+                  </button>
                   <button
                     className="ag-btn-secondary glass-interactive"
                     onClick={() => void antigravityAcpService.detectCli(profile.command)}
@@ -1066,6 +1255,47 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
                     <span>CLI Docs</span>
                   </button>
                 </div>
+
+                {/* Manual Terminal Install Fallback */}
+                {(profile.command === 'agy' || profile.command === 'gemini') && (
+                  <div className="ag-manual-install-wrap">
+                    <button
+                      type="button"
+                      className="ag-manual-toggle"
+                      onClick={() => setShowManualInstall((v) => !v)}
+                    >
+                      <Terminal size={11} />
+                      <span>Manual Terminal Install Command</span>
+                      {showManualInstall ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                    </button>
+                    {showManualInstall && (
+                      <div className="ag-manual-card">
+                        <div className="ag-manual-cmd-row">
+                          <code className="ag-manual-cmd">
+                            {antigravityAcpService.getManualInstallCommand(profile.command)}
+                          </code>
+                          <button
+                            type="button"
+                            className="ag-code-btn glass-interactive"
+                            onClick={() =>
+                              handleCopy(
+                                antigravityAcpService.getManualInstallCommand(profile.command),
+                                'manual-install'
+                              )
+                            }
+                          >
+                            {copiedId === 'manual-install' ? <Check size={11} /> : <Copy size={11} />}
+                            <span>{copiedId === 'manual-install' ? 'Copied' : 'Copy'}</span>
+                          </button>
+                        </div>
+                        <div className="ag-manual-hint">
+                          Run this in your terminal, then click <strong>Re-scan PATH</strong> above (or <strong>Locate Executable…</strong> if installed outside PATH).
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {installLogs.length > 0 && (
                   <pre className="ag-logs-box custom-scrollbar" style={{ width: '100%', textAlign: 'left' }}>
                     {installLogs.join('\n')}
@@ -1075,8 +1305,39 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
                   className="ag-link-btn"
                   onClick={() => toggleDrawer('settings')}
                 >
-                  Configure custom executable path or Gemini CLI ACP →
+                  Switch to Gemini CLI ACP or Custom Executable →
                 </button>
+              </div>
+            )}
+
+            {/* Consistent Fallback Card to Built-in AI Chat / Key Vault */}
+            {isElectronApp && (onFallbackToAiChat || onOpenAiKeyVault) && (
+              <div className="ag-fallback-box">
+                <div className="ag-fallback-label">
+                  Don&apos;t want to install or sign in to <code>{profile.command}</code> right now?
+                </div>
+                <div className="ag-fallback-actions">
+                  {onFallbackToAiChat && (
+                    <button
+                      type="button"
+                      className="ag-btn-secondary sm glass-interactive"
+                      onClick={onFallbackToAiChat}
+                    >
+                      <Bot size={12} />
+                      <span>Use Built-in AI Chat</span>
+                    </button>
+                  )}
+                  {onOpenAiKeyVault && (
+                    <button
+                      type="button"
+                      className="ag-btn-secondary sm glass-interactive"
+                      onClick={onOpenAiKeyVault}
+                    >
+                      <KeyRound size={12} />
+                      <span>API Key Vault</span>
+                    </button>
+                  )}
+                </div>
               </div>
             )}
           </div>

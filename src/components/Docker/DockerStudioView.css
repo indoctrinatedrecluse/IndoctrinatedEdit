@@ -4,10 +4,24 @@
   display: flex;
   flex-direction: column;
   height: 100%;
-  background: var(--bg-primary);
-  color: var(--text-normal);
+  background: transparent;
+  color: var(--text-primary, #E2E8F0);
   font-size: 12px;
   user-select: none;
+}
+
+@keyframes dockerSpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.docker-studio-root .spin {
+  animation: dockerSpin 1s linear infinite;
+}
+
+.docker-studio-root select option {
+  background: #141A2A;
+  color: #FFFFFF;
 }
 
 .docker-studio-root .engine-mode-header {
@@ -680,8 +694,8 @@
 
 /* Manifest Lab */
 .docker-studio-root .manifest-inputs-bar {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)) auto;
+  display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   align-items: flex-end;
   padding: 8px;
@@ -694,6 +708,7 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+  flex: 1 1 110px;
 }
 
 .docker-studio-root .input-group label {
@@ -883,6 +898,8 @@
   display: flex;
   flex-direction: column;
   gap: 3px;
+  max-height: 210px;
+  overflow-y: auto;
 }
 
 .docker-studio-root .log-line {

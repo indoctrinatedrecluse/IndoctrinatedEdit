@@ -1,13 +1,27 @@
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import http from 'node:http'
 import net from 'node:net'
 import tls from 'node:tls'
-import { execFile, spawn } from 'node:child_process'
+import { execFile, spawn, ChildProcess } from 'node:child_process'
+import { createRequire } from 'node:module'
 import { promisify } from 'node:util'
 import { sqliteWasmService } from './sqlite-wasm-service'
 import type { BrowserWindow, IpcMain } from 'electron'
-import WebSocket from 'ws'
+import WebSocket, { WebSocketServer } from 'ws'
 import * as grpc from '@grpc/grpc-js'
 import * as protoLoader from '@grpc/proto-loader'
+import type { IPty } from 'node-pty'
+
+const requireFromMain = createRequire(import.meta.url)
+let nodePtyModule: typeof import('node-pty') | null = null
+try {
+  nodePtyModule = requireFromMain('node-pty')
+} catch {
+  nodePtyModule = null
+}
 
 const execFileAsync = promisify(execFile)
 
@@ -85,6 +99,9 @@ export interface MockRouteSpec {
   path: string
   statusCode: number
   delayMs: number
+  latencyJitterMs?: number
+  errorRatePercent?: number
+  errorStatusCode?: number
   headers: Record<string, string>
   responseBody: string
   isEnabled: boolean
@@ -98,6 +115,46 @@ export interface MockTrafficEvent {
   statusCode: number
   latencyMs: number
   matchedEndpointId?: string
+  requestHeaders?: Record<string, string>
+  requestBody?: string
+  responseBody?: string
+}
+
+export function expandMockTemplateTokens(
+  template: string,
+  ctx: {
+    params?: Record<string, string>
+    query?: Record<string, string>
+    headers?: Record<string, string>
+    bodyJson?: Record<string, any> | null
+  } = {}
+): string {
+  let out = template || ''
+  const params = ctx.params || {}
+  const query = ctx.query || {}
+  const headers = ctx.headers || {}
+  const bodyJson = ctx.bodyJson || null
+
+  for (const [k, v] of Object.entries(params)) {
+    out = out.replace(new RegExp(`\\{\\{\\s*(?:req\\.params\\.)?${k}\\s*\\}\\}`, 'g'), v)
+  }
+  out = out.replace(/\{\{\s*req\.query\.([a-zA-Z0-9_.-]+)\s*\}\}/g, (_, key) => query[key] ?? '')
+  out = out.replace(/\{\{\s*req\.headers\.([a-zA-Z0-9_-]+)\s*\}\}/gi, (_, key) => headers[key.toLowerCase()] ?? '')
+  out = out.replace(/\{\{\s*req\.body\.([a-zA-Z0-9_.-]+)\s*\}\}/g, (_, pathKey) => {
+    if (!bodyJson || typeof bodyJson !== 'object') return ''
+    const val = pathKey.split('.').reduce((acc: any, part: string) => (acc && acc[part] !== undefined ? acc[part] : undefined), bodyJson)
+    return val === undefined ? '' : typeof val === 'object' ? JSON.stringify(val) : String(val)
+  })
+
+  const names = ['Alex Mercer', 'Elena Rostova', 'Marcus Reed', 'Sarah Connor', 'Devon Miles']
+  return out
+    .replace(/\{\{\s*(?:\$uuid|faker\.uuid)\s*\}\}/g, () => crypto.randomUUID())
+    .replace(/\{\{\s*\$randomInt\s*\}\}/g, () => String(Math.floor(Math.random() * 10000)))
+    .replace(/\{\{\s*faker\.id\s*\}\}/g, () => `id_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`)
+    .replace(/\{\{\s*faker\.name\s*\}\}/g, () => names[Math.floor(Math.random() * names.length)])
+    .replace(/\{\{\s*faker\.email\s*\}\}/g, () => `user_${Math.floor(Math.random() * 900 + 100)}@indoctrinated.io`)
+    .replace(/\{\{\s*faker\.price\s*\}\}/g, () => (Math.random() * 199 + 1).toFixed(2))
+    .replace(/\{\{\s*timestamp\s*\}\}/g, () => new Date().toISOString())
 }
 
 class RealMockHttpServer {
@@ -157,58 +214,111 @@ class RealMockHttpServer {
           return
         }
 
-        const matched = this.matchRoute(method, reqUrl)
-        if (!matched) {
-          res.writeHead(404, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({ error: `MockLab: No enabled route matched ${method} ${reqUrl}` }))
-          this.onTraffic?.({
-            id: `tr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-            timestamp: new Date().toLocaleTimeString(),
-            method,
-            path: reqUrl,
-            statusCode: 404,
-            latencyMs: Date.now() - start,
-          })
-          return
+        const normalizedReqHeaders: Record<string, string> = {}
+        for (const [k, v] of Object.entries(req.headers || {})) {
+          if (v !== undefined) normalizedReqHeaders[k.toLowerCase()] = Array.isArray(v) ? v.join(', ') : String(v)
         }
 
-        const { route, params } = matched
         let reqBody = ''
         req.on('data', (chunk) => {
           if (reqBody.length < 256_000) reqBody += chunk.toString()
         })
         req.on('end', () => {
-          const send = () => {
-            let body = route.responseBody || ''
-            for (const [k, v] of Object.entries(params)) {
-              body = body.replace(new RegExp(`\\{\\{\\s*${k}\\s*\\}\\}`, 'g'), v)
-            }
-            const names = ['Alex Rivera', 'Jordan Lee', 'Morgan Patel', 'Taylor Kim', 'Casey Brooks']
-            const pickName = names[Math.floor(Math.random() * names.length)]
-            body = body
-              .replace(/\{\{\s*faker\.id\s*\}\}/g, `id_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`)
-              .replace(/\{\{\s*faker\.name\s*\}\}/g, pickName)
-              .replace(/\{\{\s*faker\.email\s*\}\}/g, `${pickName.toLowerCase().replace(/\s+/g, '.')}@example.local`)
-              .replace(/\{\{\s*faker\.price\s*\}\}/g, (Math.random() * 199 + 1).toFixed(2))
-              .replace(/\{\{\s*timestamp\s*\}\}/g, new Date().toISOString())
+          const matched = this.matchRoute(method, reqUrl)
+          if (!matched) {
+            const notFoundBody = JSON.stringify({ error: `MockLab: No enabled route matched ${method} ${reqUrl}` })
+            res.writeHead(404, { 'Content-Type': 'application/json' })
+            res.end(notFoundBody)
+            this.onTraffic?.({
+              id: `tr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              timestamp: new Date().toLocaleTimeString(),
+              method,
+              path: reqUrl,
+              statusCode: 404,
+              latencyMs: Date.now() - start,
+              requestHeaders: normalizedReqHeaders,
+              requestBody: reqBody || undefined,
+              responseBody: notFoundBody,
+            })
+            return
+          }
 
+          const { route, params } = matched
+          let parsedBody: Record<string, any> | null = null
+          if (reqBody) {
+            try {
+              parsedBody = JSON.parse(reqBody)
+            } catch {
+              parsedBody = null
+            }
+          }
+          const query: Record<string, string> = {}
+          try {
+            const qIdx = reqUrl.indexOf('?')
+            if (qIdx >= 0) {
+              const sp = new URLSearchParams(reqUrl.slice(qIdx + 1))
+              sp.forEach((v, k) => {
+                query[k] = v
+              })
+            }
+          } catch {
+            // ignore query parse edge case
+          }
+
+          const send = () => {
+            const faultPct = Math.max(0, Math.min(100, Number(route.errorRatePercent) || 0))
+            const shouldInjectFault = faultPct > 0 && Math.random() * 100 < faultPct
+            if (shouldInjectFault) {
+              const faultCode = Number(route.errorStatusCode) || 503
+              const faultBody = JSON.stringify({
+                error: 'MOCKLAB_CHAOS_FAULT',
+                message: `Injected simulated fault (${faultCode}) at ${faultPct}% chaos rate`,
+                route: route.path,
+              }, null, 2)
+              res.writeHead(faultCode, { 'Content-Type': 'application/json', 'X-MockLab-Chaos': 'injected' })
+              res.end(faultBody)
+              this.onTraffic?.({
+                id: `tr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                timestamp: new Date().toLocaleTimeString(),
+                method,
+                path: reqUrl,
+                statusCode: faultCode,
+                latencyMs: Date.now() - start,
+                matchedEndpointId: route.id,
+                requestHeaders: normalizedReqHeaders,
+                requestBody: reqBody || undefined,
+                responseBody: faultBody,
+              })
+              return
+            }
+
+            const body = expandMockTemplateTokens(route.responseBody || '', {
+              params,
+              query,
+              headers: normalizedReqHeaders,
+              bodyJson: parsedBody,
+            })
+            const status = Number(route.statusCode) || 200
             const headers: Record<string, string> = { 'Content-Type': 'application/json', ...(route.headers || {}) }
-            res.writeHead(Number(route.statusCode) || 200, headers)
+            res.writeHead(status, headers)
             res.end(body)
             this.onTraffic?.({
               id: `tr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
               timestamp: new Date().toLocaleTimeString(),
               method,
               path: reqUrl,
-              statusCode: Number(route.statusCode) || 200,
+              statusCode: status,
               latencyMs: Date.now() - start,
               matchedEndpointId: route.id,
+              requestHeaders: normalizedReqHeaders,
               requestBody: reqBody || undefined,
               responseBody: body,
-            } as any)
+            })
           }
 
-          const delay = Math.max(0, Math.min(Number(route.delayMs) || 0, 30000))
+          const baseDelay = Math.max(0, Math.min(Number(route.delayMs) || 0, 30000))
+          const jitter = Math.max(0, Math.min(Number(route.latencyJitterMs) || 0, 15000))
+          const delay = baseDelay + (jitter > 0 ? Math.floor(Math.random() * (jitter + 1)) : 0)
           if (delay > 0) setTimeout(send, delay)
           else send()
         })
@@ -635,31 +745,100 @@ export async function execInfraCli(
 }
 
 // =========================================================================
-// 6. PURE-JS gRPC PROTO INSPECTOR & UNARY CLIENT
+// 6. PURE-JS gRPC PROTO INSPECTOR & UNARY / STREAMING CLIENT
 // =========================================================================
+function synthesizeProtoMessage(msgType: any, depth = 0): Record<string, any> {
+  if (!msgType || depth > 4) return {}
+  const fields: any[] = Array.isArray(msgType?.type?.field)
+    ? msgType.type.field
+    : Array.isArray(msgType?.field)
+      ? msgType.field
+      : []
+  const sample: Record<string, any> = {}
+  for (const f of fields) {
+    if (!f?.name) continue
+    let val: any = ''
+    switch (f.type) {
+      case 'TYPE_INT32':
+      case 'TYPE_INT64':
+      case 'TYPE_UINT32':
+      case 'TYPE_UINT64':
+      case 'TYPE_SINT32':
+      case 'TYPE_SINT64':
+      case 'TYPE_FIXED32':
+      case 'TYPE_FIXED64':
+        val = 1
+        break
+      case 'TYPE_DOUBLE':
+      case 'TYPE_FLOAT':
+        val = 1.0
+        break
+      case 'TYPE_BOOL':
+        val = true
+        break
+      case 'TYPE_BYTES':
+        val = ''
+        break
+      case 'TYPE_ENUM':
+        val = 0
+        break
+      case 'TYPE_MESSAGE':
+        val = {}
+        break
+      default:
+        val = f.name === 'id' ? '123' : 'sample'
+    }
+    sample[f.name] = f.label === 'LABEL_REPEATED' ? [val] : val
+  }
+  return sample
+}
+
+export interface GrpcMethodDetail {
+  name: string
+  requestStream: boolean
+  responseStream: boolean
+  samplePayload: Record<string, any>
+}
+
 export async function inspectGrpcProto(protoPath: string): Promise<{
   ok: boolean
-  services: Array<{ name: string; methods: string[] }>
+  services: Array<{
+    name: string
+    methods: string[]
+  }>
+  serviceMethodDetails?: Record<string, GrpcMethodDetail[]>
   error?: string
 }> {
   try {
+    const dir = path.dirname(protoPath)
     const packageDef = await protoLoader.load(protoPath, {
       keepCase: true,
       longs: String,
       enums: String,
       defaults: true,
       oneofs: true,
+      includeDirs: dir ? [dir] : undefined,
     })
     const services: Array<{ name: string; methods: string[] }> = []
+    const serviceMethodDetails: Record<string, GrpcMethodDetail[]> = {}
     for (const [fullName, def] of Object.entries<any>(packageDef)) {
       if (def && typeof def === 'object' && !('format' in def)) {
         const methodNames = Object.keys(def).filter((k) => def[k]?.path)
         if (methodNames.length > 0) {
+          serviceMethodDetails[fullName] = methodNames.map((mName) => {
+            const mDef = def[mName] || {}
+            return {
+              name: mName,
+              requestStream: Boolean(mDef.requestStream),
+              responseStream: Boolean(mDef.responseStream),
+              samplePayload: synthesizeProtoMessage(mDef.requestType),
+            }
+          })
           services.push({ name: fullName, methods: methodNames })
         }
       }
     }
-    return { ok: true, services }
+    return { ok: true, services, serviceMethodDetails }
   } catch (err: any) {
     return { ok: false, services: [], error: err?.message || String(err) }
   }
@@ -674,15 +853,17 @@ export async function invokeGrpcUnary(options: {
   metadata?: Record<string, string>
   useTls?: boolean
   timeoutMs?: number
-}): Promise<{ ok: boolean; response?: any; latencyMs: number; error?: string }> {
+}): Promise<{ ok: boolean; response?: any; streamedCount?: number; latencyMs: number; error?: string }> {
   const start = Date.now()
   try {
+    const dir = path.dirname(options.protoPath)
     const packageDef = await protoLoader.load(options.protoPath, {
       keepCase: true,
       longs: String,
       enums: String,
       defaults: true,
       oneofs: true,
+      includeDirs: dir ? [dir] : undefined,
     })
     const loaded: any = grpc.loadPackageDefinition(packageDef)
     const parts = options.serviceName.split('.')
@@ -693,6 +874,11 @@ export async function invokeGrpcUnary(options: {
     if (typeof cursor !== 'function') {
       return { ok: false, latencyMs: Date.now() - start, error: `Service "${options.serviceName}" not found in proto.` }
     }
+
+    const svcDef = packageDef[options.serviceName] as any
+    const methodDef = svcDef?.[options.methodName]
+    const isResponseStream = Boolean(methodDef?.responseStream)
+    const isRequestStream = Boolean(methodDef?.requestStream)
 
     const creds = options.useTls ? grpc.credentials.createSsl() : grpc.credentials.createInsecure()
     const client = new cursor(options.address, creds)
@@ -708,6 +894,45 @@ export async function invokeGrpcUnary(options: {
         resolve({ ok: false, latencyMs: Date.now() - start, error: `Method "${options.methodName}" not found.` })
         return
       }
+      if (isResponseStream && !isRequestStream) {
+        const items: any[] = []
+        const call = client[options.methodName](options.payload || {}, meta, { deadline })
+        call.on('data', (chunk: any) => {
+          items.push(chunk)
+        })
+        call.on('error', (err: any) => {
+          try { client.close() } catch {}
+          resolve({
+            ok: items.length > 0,
+            response: items.length > 0 ? items : undefined,
+            streamedCount: items.length,
+            latencyMs: Date.now() - start,
+            error: err?.details || err?.message || String(err),
+          })
+        })
+        call.on('end', () => {
+          try { client.close() } catch {}
+          resolve({ ok: true, response: items, streamedCount: items.length, latencyMs: Date.now() - start })
+        })
+        return
+      }
+      if (isRequestStream) {
+        const call = client[options.methodName](meta, { deadline }, (err: any, response: any) => {
+          try { client.close() } catch {}
+          if (err) {
+            resolve({ ok: false, latencyMs: Date.now() - start, error: err.details || err.message || String(err) })
+          } else {
+            resolve({ ok: true, response, latencyMs: Date.now() - start })
+          }
+        })
+        const items = Array.isArray(options.payload) ? options.payload : [options.payload || {}]
+        for (const item of items) {
+          call.write?.(item)
+        }
+        call.end?.()
+        return
+      }
+
       client[options.methodName](options.payload || {}, meta, { deadline }, (err: any, response: any) => {
         try {
           client.close()
@@ -907,8 +1132,18 @@ class InfraSocketManager {
         })
 
         ws.on('message', (data, isBinary) => {
-          const text = isBinary ? `[Binary ${Buffer.byteLength(data as any)} bytes] ${Buffer.from(data as any).toString('hex').slice(0, 256)}` : String(data)
-          this.emit('infra:wsEvent', { id: options.id, type: 'message', data: text, isBinary })
+          const buf = Buffer.from(data as any)
+          const text = isBinary
+            ? `[Binary ${buf.byteLength} bytes] ${buf.toString('hex').slice(0, 4096)}`
+            : String(data)
+          this.emit('infra:wsEvent', {
+            id: options.id,
+            type: 'message',
+            data: text,
+            hex: buf.toString('hex').slice(0, 4096),
+            byteLength: buf.byteLength,
+            isBinary,
+          })
         })
 
         ws.on('pong', (data) => {
@@ -933,9 +1168,17 @@ class InfraSocketManager {
     })
   }
 
-  public wsSend(id: string, payload: string): boolean {
+  public wsSend(id: string, payload: string, isBinaryHex = false): boolean {
     const ws = this.wsSessions.get(id)
     if (!ws || ws.readyState !== WebSocket.OPEN) return false
+    if (isBinaryHex) {
+      const cleaned = payload.replace(/\s+/g, '')
+      if (!/^[0-9a-fA-F]*$/.test(cleaned) || cleaned.length % 2 !== 0) {
+        return false
+      }
+      ws.send(Buffer.from(cleaned, 'hex'))
+      return true
+    }
     ws.send(payload)
     return true
   }
@@ -962,11 +1205,11 @@ class InfraSocketManager {
     host: string
     port: number
     useTls?: boolean
-  }): Promise<{ ok: boolean; error?: string }> {
+  }): Promise<{ ok: boolean; error?: string; tlsInfo?: Record<string, any> }> {
     this.tcpDisconnect(options.id)
     return new Promise((resolve) => {
       const sock = options.useTls
-        ? tls.connect({ host: options.host, port: options.port, rejectUnauthorized: false })
+        ? tls.connect({ host: options.host, port: options.port, servername: options.host, rejectUnauthorized: false })
         : net.createConnection({ host: options.host, port: options.port })
 
       let settled = false
@@ -982,8 +1225,25 @@ class InfraSocketManager {
         clearTimeout(timer)
         settled = true
         this.tcpSessions.set(options.id, sock)
-        this.emit('infra:tcpEvent', { id: options.id, type: 'open' })
-        resolve({ ok: true })
+        let tlsInfo: Record<string, any> | undefined
+        if (options.useTls && sock instanceof tls.TLSSocket) {
+          const cert = sock.getPeerCertificate()
+          const cipher = sock.getCipher()
+          tlsInfo = {
+            authorized: sock.authorized,
+            authorizationError: sock.authorizationError ? String(sock.authorizationError) : undefined,
+            protocol: sock.getProtocol(),
+            cipher: cipher ? `${cipher.name} (${cipher.version})` : undefined,
+            subject: cert?.subject?.CN || (cert?.subject ? JSON.stringify(cert.subject) : undefined),
+            issuer: cert?.issuer?.CN || (cert?.issuer ? JSON.stringify(cert.issuer) : undefined),
+            validFrom: cert?.valid_from,
+            validTo: cert?.valid_to,
+            fingerprint256: cert?.fingerprint256,
+            subjectAltName: cert?.subjectaltname,
+          }
+        }
+        this.emit('infra:tcpEvent', { id: options.id, type: 'open', tlsInfo })
+        resolve({ ok: true, tlsInfo })
       })
 
       sock.on('data', (chunk: Buffer) => {
@@ -1055,28 +1315,50 @@ class InfraSocketManager {
         const decoder = new TextDecoder()
         let buffer = ''
         let curEvent = 'message'
+        let curEventId: string | undefined
         let curData: string[] = []
+        const flushEvent = () => {
+          if (curData.length > 0) {
+            this.emit('infra:sseEvent', {
+              id: options.id,
+              type: 'message',
+              eventName: curEvent,
+              eventId: curEventId,
+              data: curData.join('\n'),
+            })
+            curEvent = 'message'
+            curData = []
+          }
+        }
         try {
           while (true) {
             const { done, value } = await reader.read()
-            if (done) break
+            if (done) {
+              if (buffer.trim()) {
+                for (const remLine of buffer.split(/\r?\n/)) {
+                  if (remLine.startsWith('event:')) curEvent = remLine.slice(6).trim() || 'message'
+                  else if (remLine.startsWith('id:')) curEventId = remLine.slice(3).trim()
+                  else if (remLine.startsWith('data:')) curData.push(remLine.slice(5).replace(/^ /, ''))
+                }
+              }
+              flushEvent()
+              break
+            }
             buffer += decoder.decode(value, { stream: true })
             const lines = buffer.split(/\r?\n/)
             buffer = lines.pop() || ''
             for (const line of lines) {
               if (line === '') {
-                if (curData.length > 0) {
-                  this.emit('infra:sseEvent', {
-                    id: options.id,
-                    type: 'message',
-                    eventName: curEvent,
-                    data: curData.join('\n'),
-                  })
-                  curEvent = 'message'
-                  curData = []
-                }
+                flushEvent()
               } else if (line.startsWith('event:')) {
                 curEvent = line.slice(6).trim() || 'message'
+              } else if (line.startsWith('id:')) {
+                curEventId = line.slice(3).trim()
+              } else if (line.startsWith('retry:')) {
+                const retryMs = parseInt(line.slice(6).trim(), 10)
+                if (Number.isFinite(retryMs)) {
+                  this.emit('infra:sseEvent', { id: options.id, type: 'retry', retryMs })
+                }
               } else if (line.startsWith('data:')) {
                 curData.push(line.slice(5).replace(/^ /, ''))
               }
@@ -1113,6 +1395,10 @@ class InfraSocketManager {
     for (const id of Array.from(this.redisSubSessions.keys())) this.redisUnsubscribe(id)
     for (const id of Array.from(this.sseSessions.keys())) this.sseDisconnect(id)
     void realMockHttpServer.stop()
+    void realMockWsServer.stop()
+    sshTunnelManager.disposeAll()
+    infraPtyManager.disposeAll()
+    infraProcessStreamer.disposeAll()
     sqliteWasmService.disposeAll()
   }
 
@@ -1262,15 +1548,20 @@ export function parsePosixLsOutput(stdout: string): SftpEntry[] {
   for (const raw of stdout.split(/\r?\n/)) {
     const line = raw.trim()
     if (!line || line.startsWith('total ') || line.startsWith('sftp>')) continue
-    const m = line.match(/^([d\-lcbps][rwxstST\-]{9})\s+\d+\s+\S+\s+\S+\s+(\d+)\s+([A-Za-z]{3}\s+\d+\s+[\d:]+)\s+(.+)$/)
+    const m = line.match(
+      /^([d\-lcbps][rwxstST\-]{9})\s+\d+\s+\S+\s+\S+\s+(\d+)\s+((?:[A-Za-z]{3}\s+\d+\s+[\d:]+|\d{4}-\d{2}-\d{2}\s+[\d:]+))\s+(.+)$/
+    )
     if (!m) continue
     const perms = m[1]
     const bytes = Number(m[2])
     const modified = m[3]
-    const name = m[4].replace(/\s+->\s+.*$/, '')
+    const rawName = m[4]
+    const symlinkTarget = rawName.includes(' -> ') ? rawName.split(' -> ').pop() || '' : ''
+    const name = rawName.replace(/\s+->\s+.*$/, '')
     if (name === '.') continue
+    const isDir = perms.startsWith('d') || (perms.startsWith('l') && symlinkTarget.endsWith('/'))
     const size =
-      perms.startsWith('d')
+      isDir
         ? '--'
         : bytes >= 1024 * 1024
         ? `${(bytes / (1024 * 1024)).toFixed(1)} MB`
@@ -1279,7 +1570,7 @@ export function parsePosixLsOutput(stdout: string): SftpEntry[] {
         : `${bytes} B`
     entries.push({
       name,
-      type: perms.startsWith('d') ? 'directory' : 'file',
+      type: isDir ? 'directory' : 'file',
       size,
       permissions: perms,
       modified,
@@ -1566,13 +1857,686 @@ export async function ftpDeleteFile(
   }
 }
 
+class RealMockWsServer {
+  private wss: WebSocketServer | null = null
+  private port = 4041
+  private echoMode = true
+  private autoReply: string = ''
+  private onServerEvent?: (ev: any) => void
+
+  public setEventCallback(cb: (ev: any) => void): void {
+    this.onServerEvent = cb
+  }
+
+  public async start(options: {
+    port?: number
+    echoMode?: boolean
+    autoReply?: string
+  }): Promise<{ running: boolean; port: number; clients: number; error?: string }> {
+    await this.stop()
+    const port = options.port || 4041
+    this.echoMode = options.echoMode !== false
+    this.autoReply = options.autoReply || ''
+    return new Promise((resolve) => {
+      try {
+        const wss = new WebSocketServer({ host: '127.0.0.1', port })
+        wss.once('listening', () => {
+          this.wss = wss
+          this.port = port
+          this.onServerEvent?.({ type: 'started', port })
+          resolve({ running: true, port, clients: 0 })
+        })
+        wss.once('error', (err: any) => {
+          resolve({ running: false, port, clients: 0, error: err?.message || String(err) })
+        })
+        wss.on('connection', (client, req) => {
+          const clientAddr = `${req.socket.remoteAddress || '127.0.0.1'}:${req.socket.remotePort || ''}`
+          this.onServerEvent?.({
+            type: 'client_connected',
+            clientCount: wss.clients.size,
+            info: `Client connected (${clientAddr})`,
+          })
+          client.on('message', (data, isBinary) => {
+            const text = isBinary ? `[Binary ${Buffer.byteLength(data as any)} bytes] ${Buffer.from(data as any).toString('hex')}` : String(data)
+            this.onServerEvent?.({
+              type: 'client_message',
+              data: text,
+              clientCount: wss.clients.size,
+            })
+            if (this.echoMode) {
+              const reply = this.autoReply
+                ? this.autoReply.replace(/\{\{message\}\}/g, text).replace(/\{\{timestamp\}\}/g, new Date().toISOString())
+                : `[Echo] ${text}`
+              if (client.readyState === WebSocket.OPEN) {
+                client.send(reply)
+              }
+            }
+          })
+          client.on('close', () => {
+            this.onServerEvent?.({
+              type: 'client_disconnected',
+              clientCount: wss.clients.size,
+              info: `Client disconnected (${clientAddr})`,
+            })
+          })
+        })
+      } catch (err: any) {
+        resolve({ running: false, port, clients: 0, error: err?.message || String(err) })
+      }
+    })
+  }
+
+  public broadcast(message: string): { sent: number } {
+    if (!this.wss) return { sent: 0 }
+    let sent = 0
+    for (const c of this.wss.clients) {
+      if (c.readyState === WebSocket.OPEN) {
+        c.send(message)
+        sent++
+      }
+    }
+    return { sent }
+  }
+
+  public async stop(): Promise<boolean> {
+    if (!this.wss) return true
+    const s = this.wss
+    this.wss = null
+    return new Promise((resolve) => {
+      try {
+        for (const c of s.clients) c.terminate()
+        s.close(() => resolve(true))
+      } catch {
+        resolve(true)
+      }
+    })
+  }
+
+  public getStatus(): { running: boolean; port: number; clients: number } {
+    return {
+      running: this.wss !== null,
+      port: this.port,
+      clients: this.wss ? this.wss.clients.size : 0,
+    }
+  }
+}
+
+export async function sftpMkdir(
+  spec: SshConnSpec & { remoteDir: string }
+): Promise<{ ok: boolean; error?: string }> {
+  const res = await execSshCommand({
+    ...spec,
+    command: `mkdir -p ${shellQuotePosix(spec.remoteDir)}`,
+  })
+  return res.ok ? { ok: true } : { ok: false, error: res.stderr }
+}
+
+export async function sftpRename(
+  spec: SshConnSpec & { fromPath: string; toPath: string }
+): Promise<{ ok: boolean; error?: string }> {
+  const res = await execSshCommand({
+    ...spec,
+    command: `mv ${shellQuotePosix(spec.fromPath)} ${shellQuotePosix(spec.toPath)}`,
+  })
+  return res.ok ? { ok: true } : { ok: false, error: res.stderr }
+}
+
+export async function ftpDownloadBinary(
+  spec: FtpConnSpec & { remoteFile: string; localPath: string }
+): Promise<{ ok: boolean; bytes?: number; error?: string }> {
+  try {
+    const buf = await withFtpSession(spec, async ({ sendCmd, openPasvSocket }) => {
+      const dataSock = await openPasvSocket()
+      const chunks: Buffer[] = []
+      const done = new Promise<Buffer>((resolve, reject) => {
+        dataSock.on('data', (c: Buffer) => chunks.push(c))
+        dataSock.once('end', () => resolve(Buffer.concat(chunks)))
+        dataSock.once('error', reject)
+      })
+      const retr = await sendCmd(`RETR ${spec.remoteFile}`)
+      if (retr.code >= 400) {
+        dataSock.destroy()
+        throw new Error(`FTP RETR failed: ${retr.text}`)
+      }
+      return await done
+    })
+    await fs.promises.writeFile(spec.localPath, buf)
+    return { ok: true, bytes: buf.byteLength }
+  } catch (err: any) {
+    return { ok: false, error: err?.message || String(err) }
+  }
+}
+
+export async function ftpUploadBinary(
+  spec: FtpConnSpec & { localPath: string; remoteFile: string }
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const buf = await fs.promises.readFile(spec.localPath)
+    await withFtpSession(spec, async ({ sendCmd, openPasvSocket }) => {
+      const dataSock = await openPasvSocket()
+      const stor = await sendCmd(`STOR ${spec.remoteFile}`)
+      if (stor.code >= 400) {
+        dataSock.destroy()
+        throw new Error(`FTP STOR failed: ${stor.text}`)
+      }
+      await new Promise<void>((resolve, reject) => {
+        dataSock.once('error', reject)
+        dataSock.end(buf, () => resolve())
+      })
+    })
+    return { ok: true }
+  } catch (err: any) {
+    return { ok: false, error: err?.message || String(err) }
+  }
+}
+
+export interface SshConfigHostEntry {
+  alias: string
+  hostName: string
+  port: number
+  user: string
+  identityFile?: string
+}
+
+export async function readSshConfigHosts(): Promise<{ ok: boolean; entries: SshConfigHostEntry[]; error?: string }> {
+  try {
+    const configPath = path.join(os.homedir(), '.ssh', 'config')
+    if (!fs.existsSync(configPath)) return { ok: true, entries: [] }
+    const content = await fs.promises.readFile(configPath, 'utf8')
+    const entries: SshConfigHostEntry[] = []
+    let current: Partial<SshConfigHostEntry> | null = null
+    const pushCurrent = () => {
+      if (current?.alias && !current.alias.includes('*') && !current.alias.includes('?')) {
+        entries.push({
+          alias: current.alias,
+          hostName: current.hostName || current.alias,
+          port: current.port || 22,
+          user: current.user || os.userInfo().username || 'root',
+          identityFile: current.identityFile,
+        })
+      }
+    }
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.replace(/#.*$/, '').trim()
+      if (!line) continue
+      const match = line.match(/^(\S+)\s+(.+)$/)
+      if (!match) continue
+      const key = match[1].toLowerCase()
+      const val = match[2].trim().replace(/^["']|["']$/g, '')
+      if (key === 'host') {
+        pushCurrent()
+        current = { alias: val.split(/\s+/)[0] }
+      } else if (current) {
+        if (key === 'hostname') current.hostName = val
+        else if (key === 'port') current.port = parseInt(val, 10) || 22
+        else if (key === 'user') current.user = val
+        else if (key === 'identityfile') {
+          current.identityFile = val.startsWith('~') ? path.join(os.homedir(), val.slice(1)) : val
+        }
+      }
+    }
+    pushCurrent()
+    return { ok: true, entries }
+  } catch (err: any) {
+    return { ok: false, entries: [], error: err?.message || String(err) }
+  }
+}
+
+export async function readKnownHosts(): Promise<{ ok: boolean; entries: Array<{ host: string; keyType: string; preview: string }>; error?: string }> {
+  try {
+    const khPath = path.join(os.homedir(), '.ssh', 'known_hosts')
+    if (!fs.existsSync(khPath)) return { ok: true, entries: [] }
+    const raw = await fs.promises.readFile(khPath, 'utf8')
+    const entries = raw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith('#'))
+      .map((line) => {
+        const parts = line.split(/\s+/)
+        return {
+          host: parts[0] || '',
+          keyType: parts[1] || '',
+          preview: parts[2] ? `${parts[2].slice(0, 18)}…${parts[2].slice(-10)}` : '',
+        }
+      })
+      .filter((e) => e.host)
+    return { ok: true, entries }
+  } catch (err: any) {
+    return { ok: false, entries: [], error: err?.message || String(err) }
+  }
+}
+
+export async function removeKnownHost(host: string): Promise<{ ok: boolean; error?: string }> {
+  try {
+    await execFileAsync('ssh-keygen', ['-R', host], { windowsHide: true, timeout: 5000 })
+    return { ok: true }
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Failed to remove host from known_hosts' }
+  }
+}
+
+export interface SshTunnelSpec {
+  id: string
+  type: 'L' | 'R' | 'D'
+  localPort: number
+  remoteHost?: string
+  remotePort?: number
+  sshHost: string
+  sshPort?: number
+  username: string
+  keyPath?: string
+}
+
+class SshTunnelManager {
+  private tunnels = new Map<string, { proc: ChildProcess; spec: SshTunnelSpec; startedAt: string }>()
+  private getWin: () => BrowserWindow | null = () => null
+
+  public setWindowGetter(fn: () => BrowserWindow | null): void {
+    this.getWin = fn
+  }
+
+  public startTunnel(spec: SshTunnelSpec): Promise<{ ok: boolean; error?: string }> {
+    this.stopTunnel(spec.id)
+    const forwardArg =
+      spec.type === 'D'
+        ? String(spec.localPort)
+        : `${spec.localPort}:${spec.remoteHost || '127.0.0.1'}:${spec.remotePort || spec.localPort}`
+    const args = [
+      '-N',
+      '-o',
+      'ExitOnForwardFailure=yes',
+      '-o',
+      'BatchMode=yes',
+      '-o',
+      'ServerAliveInterval=30',
+      '-p',
+      String(spec.sshPort || 22),
+      ...(spec.keyPath?.trim() ? ['-i', spec.keyPath.trim()] : []),
+      `-${spec.type}`,
+      forwardArg,
+      `${spec.username}@${spec.sshHost}`,
+    ]
+    return new Promise((resolve) => {
+      try {
+        const child = spawn('ssh', args, { windowsHide: true })
+        let stderr = ''
+        let settled = false
+        const settleTimer = setTimeout(() => {
+          if (!settled) {
+            settled = true
+            this.tunnels.set(spec.id, { proc: child, spec, startedAt: new Date().toLocaleTimeString() })
+            resolve({ ok: true })
+          }
+        }, 900)
+        child.stderr?.on('data', (d) => {
+          stderr += d.toString()
+        })
+        child.on('error', (err) => {
+          clearTimeout(settleTimer)
+          if (!settled) {
+            settled = true
+            resolve({ ok: false, error: err.message })
+          }
+        })
+        child.on('close', (code) => {
+          clearTimeout(settleTimer)
+          this.tunnels.delete(spec.id)
+          this.getWin()?.webContents.send('infra:tunnelEvent', { id: spec.id, type: 'closed', code, error: stderr.trim() })
+          if (!settled) {
+            settled = true
+            resolve({ ok: false, error: stderr.trim() || `Tunnel exited with code ${code}` })
+          }
+        })
+      } catch (err: any) {
+        resolve({ ok: false, error: err?.message || String(err) })
+      }
+    })
+  }
+
+  public stopTunnel(id: string): boolean {
+    const entry = this.tunnels.get(id)
+    if (!entry) return false
+    this.tunnels.delete(id)
+    try {
+      entry.proc.kill('SIGTERM')
+    } catch {}
+    return true
+  }
+
+  public listTunnels(): Array<SshTunnelSpec & { startedAt: string }> {
+    return Array.from(this.tunnels.values()).map((t) => ({ ...t.spec, startedAt: t.startedAt }))
+  }
+
+  public disposeAll(): void {
+    for (const id of Array.from(this.tunnels.keys())) {
+      this.stopTunnel(id)
+    }
+  }
+}
+
+class InfraPtyManager {
+  private sessions = new Map<string, { kind: 'pty'; proc: IPty } | { kind: 'child'; proc: ChildProcess }>()
+  private getWin: () => BrowserWindow | null = () => null
+
+  public setWindowGetter(fn: () => BrowserWindow | null): void {
+    this.getWin = fn
+  }
+
+  private emit(payload: any): void {
+    try {
+      this.getWin()?.webContents.send('infra:ptyEvent', payload)
+    } catch {}
+  }
+
+  public spawnPty(options: {
+    id: string
+    tool: 'ssh' | 'docker' | 'kubectl'
+    args: string[]
+    cols?: number
+    rows?: number
+    cwd?: string
+  }): { ok: boolean; ptyMode: boolean; error?: string } {
+    if (!['ssh', 'docker', 'kubectl'].includes(options.tool)) {
+      return { ok: false, ptyMode: false, error: 'Unsupported interactive PTY tool' }
+    }
+    this.kill(options.id)
+    const cols = Math.max(40, options.cols || 80)
+    const rows = Math.max(12, options.rows || 24)
+    const cwd = options.cwd && fs.existsSync(options.cwd) ? options.cwd : os.homedir()
+    try {
+      if (nodePtyModule) {
+        const exe = process.platform === 'win32' ? `${options.tool}.exe` : options.tool
+        const ptyProc = nodePtyModule.spawn(exe, options.args, {
+          name: 'xterm-256color',
+          cols,
+          rows,
+          cwd,
+          env: process.env as Record<string, string>,
+        })
+        this.sessions.set(options.id, { kind: 'pty', proc: ptyProc })
+        ptyProc.onData((data) => this.emit({ id: options.id, type: 'data', data }))
+        ptyProc.onExit(({ exitCode }) => {
+          this.sessions.delete(options.id)
+          this.emit({ id: options.id, type: 'exit', exitCode })
+        })
+        return { ok: true, ptyMode: true }
+      }
+      const child = spawn(options.tool, options.args, { cwd, windowsHide: true })
+      this.sessions.set(options.id, { kind: 'child', proc: child })
+      child.stdout?.on('data', (d) => this.emit({ id: options.id, type: 'data', data: d.toString('utf8') }))
+      child.stderr?.on('data', (d) => this.emit({ id: options.id, type: 'data', data: d.toString('utf8') }))
+      child.on('close', (exitCode) => {
+        this.sessions.delete(options.id)
+        this.emit({ id: options.id, type: 'exit', exitCode })
+      })
+      return { ok: true, ptyMode: false }
+    } catch (err: any) {
+      return { ok: false, ptyMode: false, error: err?.message || String(err) }
+    }
+  }
+
+  public write(id: string, data: string): boolean {
+    const s = this.sessions.get(id)
+    if (!s) return false
+    if (s.kind === 'pty') {
+      s.proc.write(data)
+    } else {
+      s.proc.stdin?.write(data)
+    }
+    return true
+  }
+
+  public resize(id: string, cols: number, rows: number): boolean {
+    const s = this.sessions.get(id)
+    if (!s || s.kind !== 'pty') return false
+    try {
+      s.proc.resize(Math.max(20, cols), Math.max(8, rows))
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  public kill(id: string): boolean {
+    const s = this.sessions.get(id)
+    if (!s) return false
+    this.sessions.delete(id)
+    try {
+      s.proc.kill()
+    } catch {}
+    return true
+  }
+
+  public disposeAll(): void {
+    for (const id of Array.from(this.sessions.keys())) {
+      this.kill(id)
+    }
+  }
+}
+
+class InfraProcessStreamer {
+  private streams = new Map<string, ChildProcess>()
+  private getWin: () => BrowserWindow | null = () => null
+
+  public setWindowGetter(fn: () => BrowserWindow | null): void {
+    this.getWin = fn
+  }
+
+  public startStream(options: {
+    id: string
+    tool: 'docker' | 'kubectl'
+    args: string[]
+    cwd?: string
+  }): { ok: boolean; error?: string } {
+    if (options.tool !== 'docker' && options.tool !== 'kubectl') {
+      return { ok: false, error: 'Unsupported streaming tool' }
+    }
+    this.stopStream(options.id)
+    try {
+      const child = spawn(options.tool, options.args, {
+        cwd: options.cwd && fs.existsSync(options.cwd) ? options.cwd : undefined,
+        windowsHide: true,
+      })
+      this.streams.set(options.id, child)
+      const sendData = (chunk: Buffer, isStderr: boolean) => {
+        try {
+          this.getWin()?.webContents.send('infra:streamEvent', {
+            id: options.id,
+            type: 'data',
+            data: chunk.toString('utf8'),
+            isStderr,
+          })
+        } catch {}
+      }
+      child.stdout?.on('data', (c) => sendData(c, false))
+      child.stderr?.on('data', (c) => sendData(c, true))
+      child.on('error', (err) => {
+        this.streams.delete(options.id)
+        try {
+          this.getWin()?.webContents.send('infra:streamEvent', { id: options.id, type: 'error', error: err.message })
+        } catch {}
+      })
+      child.on('close', (exitCode) => {
+        this.streams.delete(options.id)
+        try {
+          this.getWin()?.webContents.send('infra:streamEvent', { id: options.id, type: 'exit', exitCode })
+        } catch {}
+      })
+      return { ok: true }
+    } catch (err: any) {
+      return { ok: false, error: err?.message || String(err) }
+    }
+  }
+
+  public stopStream(id: string): boolean {
+    const proc = this.streams.get(id)
+    if (!proc) return false
+    this.streams.delete(id)
+    try {
+      proc.kill()
+    } catch {}
+    return true
+  }
+
+  public disposeAll(): void {
+    for (const id of Array.from(this.streams.keys())) {
+      this.stopStream(id)
+    }
+  }
+}
+
+export async function inspectTlsEndpoint(options: {
+  host: string
+  port?: number
+  servername?: string
+}): Promise<{ ok: boolean; info?: Record<string, any>; error?: string }> {
+  const host = (options.host || '').trim().replace(/^https?:\/\//i, '').split('/')[0]
+  const port = options.port || 443
+  if (!host) return { ok: false, error: 'Host is required' }
+  return new Promise((resolve) => {
+    const sock = tls.connect(
+      { host, port, servername: options.servername || host, rejectUnauthorized: false },
+      () => {
+        try {
+          const cert: any = sock.getPeerCertificate(true)
+          const chain: Array<{ subject: string; issuer: string; validTo: string; fingerprint256: string }> = []
+          let cursor = cert
+          const seen = new Set<string>()
+          while (cursor && cursor.fingerprint256 && !seen.has(cursor.fingerprint256)) {
+            seen.add(cursor.fingerprint256)
+            chain.push({
+              subject: cursor.subject?.CN || JSON.stringify(cursor.subject || {}),
+              issuer: cursor.issuer?.CN || JSON.stringify(cursor.issuer || {}),
+              validTo: cursor.valid_to || '',
+              fingerprint256: cursor.fingerprint256 || '',
+            })
+            cursor = cursor.issuerCertificate
+          }
+          const info = {
+            host,
+            port,
+            authorized: sock.authorized,
+            authorizationError: sock.authorizationError ? String(sock.authorizationError) : undefined,
+            protocol: sock.getProtocol(),
+            cipher: sock.getCipher()?.name,
+            subject: cert?.subject?.CN || JSON.stringify(cert?.subject || {}),
+            issuer: cert?.issuer?.CN || JSON.stringify(cert?.issuer || {}),
+            validFrom: cert?.valid_from,
+            validTo: cert?.valid_to,
+            fingerprint256: cert?.fingerprint256,
+            serialNumber: cert?.serialNumber,
+            subjectAltName: cert?.subjectaltname,
+            chain,
+          }
+          sock.destroy()
+          resolve({ ok: true, info })
+        } catch (err: any) {
+          sock.destroy()
+          resolve({ ok: false, error: err?.message || String(err) })
+        }
+      }
+    )
+    sock.setTimeout(7000, () => {
+      sock.destroy()
+      resolve({ ok: false, error: 'TLS probe timed out after 7s' })
+    })
+    sock.on('error', (err) => {
+      sock.destroy()
+      resolve({ ok: false, error: err.message })
+    })
+  })
+}
+
+export async function deriveKdfHash(options: {
+  algorithm: 'scrypt' | 'pbkdf2'
+  password: string
+  salt?: string
+  keylen?: number
+  iterations?: number
+}): Promise<{ ok: boolean; hashHex?: string; salt?: string; formatted?: string; error?: string }> {
+  try {
+    const salt = options.salt || crypto.randomBytes(16).toString('hex')
+    const keylen = Math.min(Math.max(options.keylen || 32, 16), 128)
+    if (options.algorithm === 'scrypt') {
+      const derived = await new Promise<Buffer>((resolve, reject) => {
+        crypto.scrypt(options.password || '', salt, keylen, { N: 16384, r: 8, p: 1 }, (err, dk) =>
+          err ? reject(err) : resolve(dk)
+        )
+      })
+      const hashHex = derived.toString('hex')
+      return { ok: true, hashHex, salt, formatted: `$scrypt$n=16384,r=8,p=1$${salt}$${hashHex}` }
+    }
+    const iterations = Math.min(Math.max(options.iterations || 100000, 1000), 1000000)
+    const derived = await new Promise<Buffer>((resolve, reject) => {
+      crypto.pbkdf2(options.password || '', salt, iterations, keylen, 'sha256', (err, dk) =>
+        err ? reject(err) : resolve(dk)
+      )
+    })
+    const hashHex = derived.toString('hex')
+    return { ok: true, hashHex, salt, formatted: `$pbkdf2-sha256$i=${iterations}$${salt}$${hashHex}` }
+  } catch (err: any) {
+    return { ok: false, error: err?.message || String(err) }
+  }
+}
+
+export async function computeFileChecksums(filePath: string): Promise<{
+  ok: boolean
+  sizeBytes?: number
+  md5?: string
+  sha1?: string
+  sha256?: string
+  sha512?: string
+  error?: string
+}> {
+  try {
+    const stat = await fs.promises.stat(filePath)
+    const md5 = crypto.createHash('md5')
+    const sha1 = crypto.createHash('sha1')
+    const sha256 = crypto.createHash('sha256')
+    const sha512 = crypto.createHash('sha512')
+    await new Promise<void>((resolve, reject) => {
+      const stream = fs.createReadStream(filePath)
+      stream.on('data', (chunk) => {
+        md5.update(chunk)
+        sha1.update(chunk)
+        sha256.update(chunk)
+        sha512.update(chunk)
+      })
+      stream.on('end', () => resolve())
+      stream.on('error', reject)
+    })
+    return {
+      ok: true,
+      sizeBytes: stat.size,
+      md5: md5.digest('hex'),
+      sha1: sha1.digest('hex'),
+      sha256: sha256.digest('hex'),
+      sha512: sha512.digest('hex'),
+    }
+  } catch (err: any) {
+    return { ok: false, error: err?.message || String(err) }
+  }
+}
+
+export const sshTunnelManager = new SshTunnelManager()
+export const infraPtyManager = new InfraPtyManager()
+export const infraProcessStreamer = new InfraProcessStreamer()
+export const realMockWsServer = new RealMockWsServer()
 export const infraSocketManager = new InfraSocketManager()
 
 export function setupInfraIPC(ipcMain: IpcMain, getWin: () => BrowserWindow | null): void {
   infraSocketManager.setWindowGetter(getWin)
+  sshTunnelManager.setWindowGetter(getWin)
+  infraPtyManager.setWindowGetter(getWin)
+  infraProcessStreamer.setWindowGetter(getWin)
   realMockHttpServer.setTrafficCallback((ev) => {
     try {
       getWin()?.webContents.send('infra:mockTraffic', ev)
+    } catch {}
+  })
+  realMockWsServer.setEventCallback((ev) => {
+    try {
+      getWin()?.webContents.send('infra:wsServerEvent', ev)
     } catch {}
   })
 
@@ -1602,11 +2566,21 @@ export function setupInfraIPC(ipcMain: IpcMain, getWin: () => BrowserWindow | nu
   ipcMain.handle('infra:sftpUpload', (_, spec) => sftpTransferScp('upload', spec))
   ipcMain.handle('infra:sftpDownload', (_, spec) => sftpTransferScp('download', spec))
   ipcMain.handle('infra:sftpDelete', (_, spec) => sftpDeleteFile(spec))
+  ipcMain.handle('infra:sftpMkdir', (_, spec) => sftpMkdir(spec))
+  ipcMain.handle('infra:sftpRename', (_, spec) => sftpRename(spec))
+  ipcMain.handle('infra:sshReadConfig', () => readSshConfigHosts())
+  ipcMain.handle('infra:sshReadKnownHosts', () => readKnownHosts())
+  ipcMain.handle('infra:sshRemoveKnownHost', (_, host: string) => removeKnownHost(host))
+  ipcMain.handle('infra:tunnelStart', (_, spec) => sshTunnelManager.startTunnel(spec))
+  ipcMain.handle('infra:tunnelStop', (_, id: string) => sshTunnelManager.stopTunnel(id))
+  ipcMain.handle('infra:tunnelList', () => sshTunnelManager.listTunnels())
 
   // Real RFC 959 FTP IPC
   ipcMain.handle('infra:ftpList', (_, spec) => ftpListDir(spec))
   ipcMain.handle('infra:ftpRead', (_, spec) => ftpReadFile(spec))
   ipcMain.handle('infra:ftpWrite', (_, spec) => ftpWriteFile(spec))
+  ipcMain.handle('infra:ftpDownloadBinary', (_, spec) => ftpDownloadBinary(spec))
+  ipcMain.handle('infra:ftpUploadBinary', (_, spec) => ftpUploadBinary(spec))
   ipcMain.handle('infra:ftpDelete', (_, spec) => ftpDeleteFile(spec))
 
   ipcMain.handle('infra:dockerExec', (_, args: string[], timeoutOrOpts?: number | InfraCliOptions) =>
@@ -1615,6 +2589,17 @@ export function setupInfraIPC(ipcMain: IpcMain, getWin: () => BrowserWindow | nu
   ipcMain.handle('infra:k8sExec', (_, args: string[], timeoutOrOpts?: number | InfraCliOptions) =>
     execInfraCli('kubectl', args, timeoutOrOpts)
   )
+
+  ipcMain.handle('infra:ptySpawn', (_, options) => infraPtyManager.spawnPty(options))
+  ipcMain.handle('infra:ptyWrite', (_, id: string, data: string) => infraPtyManager.write(id, data))
+  ipcMain.handle('infra:ptyResize', (_, id: string, cols: number, rows: number) => infraPtyManager.resize(id, cols, rows))
+  ipcMain.handle('infra:ptyKill', (_, id: string) => infraPtyManager.kill(id))
+  ipcMain.handle('infra:streamStart', (_, options) => infraProcessStreamer.startStream(options))
+  ipcMain.handle('infra:streamStop', (_, id: string) => infraProcessStreamer.stopStream(id))
+
+  ipcMain.handle('infra:tlsInspect', (_, options) => inspectTlsEndpoint(options))
+  ipcMain.handle('infra:kdfHash', (_, options) => deriveKdfHash(options))
+  ipcMain.handle('infra:fileChecksum', (_, filePath: string) => computeFileChecksums(filePath))
 
   // Real SQLite WASM (sql.js) & external SQL CLI IPC
   sqliteWasmService.setupIPC(ipcMain, getWin)
@@ -1625,9 +2610,15 @@ export function setupInfraIPC(ipcMain: IpcMain, getWin: () => BrowserWindow | nu
   ipcMain.handle('infra:smtpSend', (_, options) => sendSmtpDiagnostic(options))
 
   ipcMain.handle('infra:wsConnect', (_, options) => infraSocketManager.wsConnect(options))
-  ipcMain.handle('infra:wsSend', (_, id: string, payload: string) => infraSocketManager.wsSend(id, payload))
+  ipcMain.handle('infra:wsSend', (_, id: string, payload: string, isBinaryHex?: boolean) =>
+    infraSocketManager.wsSend(id, payload, Boolean(isBinaryHex))
+  )
   ipcMain.handle('infra:wsPing', (_, id: string) => infraSocketManager.wsPing(id))
   ipcMain.handle('infra:wsDisconnect', (_, id: string) => infraSocketManager.wsDisconnect(id))
+  ipcMain.handle('infra:wsServerStart', (_, options) => realMockWsServer.start(options))
+  ipcMain.handle('infra:wsServerStop', () => realMockWsServer.stop())
+  ipcMain.handle('infra:wsServerBroadcast', (_, msg: string) => realMockWsServer.broadcast(msg))
+  ipcMain.handle('infra:wsServerStatus', () => realMockWsServer.getStatus())
   ipcMain.handle('infra:sseConnect', (_, options) => infraSocketManager.sseConnect(options))
   ipcMain.handle('infra:sseDisconnect', (_, id: string) => infraSocketManager.sseDisconnect(id))
 

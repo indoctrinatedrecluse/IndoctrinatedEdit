@@ -30,6 +30,8 @@ export const MODEL_PRICING: Record<string, ModelPricing> = {
   'gemini-3.8-flash': { inputPerMillion: 0.15, outputPerMillion: 0.60 },
   'gemini-3.7-flash': { inputPerMillion: 0.15, outputPerMillion: 0.60 },
   'gemini-3.6-flash': { inputPerMillion: 0.10, outputPerMillion: 0.40 },
+  'gemini-3.5-flash': { inputPerMillion: 0.10, outputPerMillion: 0.40 },
+  'gemini-3.1-pro-preview': { inputPerMillion: 1.25, outputPerMillion: 5.00 },
 
   // Anthropic Claude Direct API
   'claude-3-7-sonnet': { inputPerMillion: 3.00, outputPerMillion: 15.00 },
@@ -42,6 +44,9 @@ export const MODEL_PRICING: Record<string, ModelPricing> = {
   'deepseek/deepseek-chat': { inputPerMillion: 0.14, outputPerMillion: 0.28 },
   'deepseek-reasoner': { inputPerMillion: 0.55, outputPerMillion: 2.19 },
   'deepseek/deepseek-r1': { inputPerMillion: 0.55, outputPerMillion: 2.19 },
+  'deepseek/deepseek-v4.1-flash': { inputPerMillion: 0.14, outputPerMillion: 0.28 },
+  'deepseek/deepseek-v4-flash': { inputPerMillion: 0.14, outputPerMillion: 0.28 },
+  'deepseek/deepseek-v4-pro': { inputPerMillion: 0.55, outputPerMillion: 2.19 },
 
   // OpenAI Direct API
   'gpt-4o': { inputPerMillion: 2.50, outputPerMillion: 10.00 },
@@ -234,6 +239,15 @@ export class AiTokenizer {
       if (msg.attachment?.code) {
         historyTokens += this.countTokens(msg.attachment.code)
       }
+      if (msg.attachments) {
+        for (const att of msg.attachments) {
+          if (att.code) historyTokens += this.countTokens(att.code)
+          if (att.imageDataUrl) historyTokens += 258
+        }
+      }
+      if (msg.images) {
+        historyTokens += msg.images.length * 258
+      }
       if (msg.toolResults) {
         for (const tr of msg.toolResults) {
           historyTokens += this.countTokens(tr.output)
@@ -271,15 +285,23 @@ export class AiTokenizer {
   }
 
   /**
-   * Estimates dollar cost in USD for the given token consumption and model.
+   * Estimates dollar cost in USD for the given token consumption and model, applying prompt-cache discount for cached tokens.
    */
-  static estimateCost(modelId: string, promptTokens: number, completionTokens: number): number {
+  static estimateCost(
+    modelId: string,
+    promptTokens: number,
+    completionTokens: number,
+    cachedInputTokens = 0
+  ): number {
     const norm = (modelId || '').toLowerCase()
     const matchKey = Object.keys(MODEL_PRICING).find((k) => norm.includes(k.toLowerCase()))
     const pricing = matchKey ? MODEL_PRICING[matchKey] : MODEL_PRICING.default
-    const inCost = (promptTokens / 1_000_000) * pricing.inputPerMillion
+    const safeCached = Math.max(0, Math.min(promptTokens, cachedInputTokens))
+    const uncachedPrompt = Math.max(0, promptTokens - safeCached)
+    const inCost = (uncachedPrompt / 1_000_000) * pricing.inputPerMillion
+    const cachedCost = (safeCached / 1_000_000) * (pricing.inputPerMillion * 0.25)
     const outCost = (completionTokens / 1_000_000) * pricing.outputPerMillion
-    return Number((inCost + outCost).toFixed(5))
+    return Number((inCost + cachedCost + outCost).toFixed(5))
   }
 
   /**

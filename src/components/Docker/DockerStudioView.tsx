@@ -32,6 +32,7 @@ import {
   K8sNode,
   K8sIngress,
 } from '../../services/dockerService'
+import { InfraPtyTerminal } from '../Common/InfraPtyTerminal'
 import './DockerStudioView.css'
 
 interface DockerStudioViewProps {
@@ -50,9 +51,19 @@ export const DockerStudioView: React.FC<DockerStudioViewProps> = ({ workspaceRoo
   const [containerExecCmd, setContainerExecCmd] = useState('uname -a')
   const [containerExecOut, setContainerExecOut] = useState<string | null>(null)
   const [composeMode, setComposeMode] = useState<'containers' | 'template'>('containers')
+  const [composeYamlDraft, setComposeYamlDraft] = useState<string>('')
   const [customComposeSvcName, setCustomComposeSvcName] = useState('')
   const [customComposeSvcImage, setCustomComposeSvcImage] = useState('')
   const [customComposeSvcPort, setCustomComposeSvcPort] = useState('')
+  const [containerPanelMode, setContainerPanelMode] = useState<'logs' | 'shell' | 'inspect'>('logs')
+  const [containerShellKey, setContainerShellKey] = useState<number>(0)
+  const [inspectData, setInspectData] = useState<any>(null)
+  const [isFollowingContainerLogs, setIsFollowingContainerLogs] = useState<boolean>(false)
+  const [podPanelMode, setPodPanelMode] = useState<'logs' | 'shell'>('logs')
+  const [podShellKey, setPodShellKey] = useState<number>(0)
+  const [isFollowingPodLogs, setIsFollowingPodLogs] = useState<boolean>(false)
+  const [k8sContexts, setK8sContexts] = useState<string[]>([])
+  const [currentK8sContext, setCurrentK8sContext] = useState<string>('')
 
   // Docker Tabs
   const [dockerTab, setDockerTab] = useState<'containers' | 'images' | 'volumes' | 'compose' | 'linter'>('containers')
@@ -87,12 +98,15 @@ export const DockerStudioView: React.FC<DockerStudioViewProps> = ({ workspaceRoo
     setIsSyncing(true)
     setActionBanner(null)
     try {
-      const [dRes, kRes] = await Promise.all([
+      const [dRes, kRes, ctxRes] = await Promise.all([
         dockerService.refreshContainersFromDaemon(),
         dockerService.refreshKubernetesFromCluster(),
+        dockerService.getK8sContextsAsync(),
       ])
       setDockerLive(dRes.live)
       setK8sLive(kRes.live)
+      setK8sContexts(ctxRes.contexts)
+      setCurrentK8sContext(ctxRes.current)
       setContainers(dockerService.getContainers())
       setImages(dockerService.getImages())
       setVolumes(dockerService.getVolumes())
@@ -103,6 +117,8 @@ export const DockerStudioView: React.FC<DockerStudioViewProps> = ({ workspaceRoo
       setNodes(dockerService.getNodes())
       if (dRes.live || kRes.live) {
         setActionBanner(`Synced live: Docker=${dRes.live ? 'Connected' : 'Sandbox'}, K8s=${kRes.live ? 'Connected' : 'Sandbox'}`)
+      } else if (dRes.error || kRes.error) {
+        setActionBanner(`Sandbox Preview (${dRes.error || kRes.error})`)
       }
     } finally {
       setIsSyncing(false)
@@ -176,9 +192,10 @@ export const DockerStudioView: React.FC<DockerStudioViewProps> = ({ workspaceRoo
   const handleDeletePod = async (id: string) => {
     const res = await dockerService.deletePodAsync(id)
     if (!res.ok && res.error) setActionBanner(res.error)
-    setPods(dockerService.getPods(selectedNamespace))
+    const nextPods = dockerService.getPods(selectedNamespace)
+    setPods(nextPods)
     if (selectedPodId === id) {
-      setSelectedPodId(null)
+      setSelectedPodId(nextPods[0]?.id || null)
     }
   }
 
@@ -195,10 +212,13 @@ export const DockerStudioView: React.FC<DockerStudioViewProps> = ({ workspaceRoo
 
   useEffect(() => {
     setExecOutput(null)
+    setIsFollowingPodLogs(false)
   }, [selectedPodId])
 
   useEffect(() => {
     setContainerExecOut(null)
+    setInspectData(null)
+    setIsFollowingContainerLogs(false)
   }, [selectedContainerId])
 
   useEffect(() => {
@@ -216,6 +236,103 @@ export const DockerStudioView: React.FC<DockerStudioViewProps> = ({ workspaceRoo
       })
     }
   }, [dockerLive, engineMode, dockerTab, selectedContainer?.id])
+
+  useEffect(() => {
+    if (!isFollowingContainerLogs || !dockerLive || !selectedContainer?.id) return
+    const streamId = `docker-logs-${selectedContainer.id}`
+    const infra = window.electronAPI?.infra
+    if (!infra?.streamStart) return
+    let active = true
+    const unsub = infra.onStreamEvent((ev) => {
+      if (!active || ev.id !== streamId) return
+      if (ev.type === 'data' && ev.data) {
+        const newLines = ev.data.split(/\r?\n/).filter(Boolean)
+        if (newLines.length > 0) {
+          setContainers((prev) =>
+            prev.map((c) =>
+              c.id === selectedContainer.id
+                ? { ...c, logs: [...c.logs, ...newLines].slice(-300) }
+                : c
+            )
+          )
+        }
+      } else if (ev.type === 'exit') {
+        setIsFollowingContainerLogs(false)
+      }
+    })
+    void infra.streamStart({
+      id: streamId,
+      tool: 'docker',
+      args: ['logs', '-f', '--tail', '50', selectedContainer.id],
+    })
+    return () => {
+      active = false
+      unsub()
+      void infra.streamStop(streamId)
+    }
+  }, [isFollowingContainerLogs, dockerLive, selectedContainer?.id])
+
+  useEffect(() => {
+    if (!isFollowingPodLogs || !k8sLive || !selectedPod?.id) return
+    const streamId = `k8s-logs-${selectedPod.id}`
+    const infra = window.electronAPI?.infra
+    if (!infra?.streamStart) return
+    let active = true
+    const unsub = infra.onStreamEvent((ev) => {
+      if (!active || ev.id !== streamId) return
+      if (ev.type === 'data' && ev.data) {
+        const newLines = ev.data.split(/\r?\n/).filter(Boolean)
+        if (newLines.length > 0) {
+          setPods((prev) =>
+            prev.map((p) =>
+              p.id === selectedPod.id
+                ? { ...p, logs: [...p.logs, ...newLines].slice(-300) }
+                : p
+            )
+          )
+        }
+      } else if (ev.type === 'exit') {
+        setIsFollowingPodLogs(false)
+      }
+    })
+    void infra.streamStart({
+      id: streamId,
+      tool: 'kubectl',
+      args: ['logs', '-f', '--tail=50', '-n', selectedPod.namespace || 'default', selectedPod.name],
+    })
+    return () => {
+      active = false
+      unsub()
+      void infra.streamStop(streamId)
+    }
+  }, [isFollowingPodLogs, k8sLive, selectedPod?.id, selectedPod?.namespace, selectedPod?.name])
+
+  useEffect(() => {
+    if (containerPanelMode === 'inspect' && selectedContainer?.id) {
+      void dockerService.inspectContainerAsync(selectedContainer.id).then((res) => {
+        if (res.ok && res.details) {
+          setInspectData(res.details)
+        } else {
+          setInspectData({ error: res.error || 'Inspect unavailable' })
+        }
+      })
+    }
+  }, [containerPanelMode, selectedContainer?.id])
+
+  const computeComposeYaml = useCallback(() => {
+    return composeMode === 'containers'
+      ? dockerService.generateComposeFromContainers(
+          containers,
+          customComposeSvcName && customComposeSvcImage
+            ? { name: customComposeSvcName, image: customComposeSvcImage, port: customComposeSvcPort }
+            : undefined
+        )
+      : dockerService.generateComposeTemplate()
+  }, [composeMode, containers, customComposeSvcName, customComposeSvcImage, customComposeSvcPort])
+
+  useEffect(() => {
+    setComposeYamlDraft(computeComposeYaml())
+  }, [computeComposeYaml])
 
   const filteredPods = pods.filter((p) => {
     const matchesNs = selectedNamespace === 'all-namespaces' || p.namespace === selectedNamespace
@@ -263,20 +380,20 @@ export const DockerStudioView: React.FC<DockerStudioViewProps> = ({ workspaceRoo
       {/* TOP ENGINE SELECTOR */}
       <div className="engine-mode-header">
         <button
-          className={`engine-mode-btn ${engineMode === 'kubernetes' ? 'active' : ''}`}
-          onClick={() => setEngineMode('kubernetes')}
-        >
-          <Radio size={14} className="engine-icon" />
-          <span>Kubernetes (K8s)</span>
-          <span className="cluster-badge-healthy">{k8sLive ? 'LIVE' : 'SANDBOX'} · {clusterSummary.status}</span>
-        </button>
-        <button
           className={`engine-mode-btn ${engineMode === 'docker' ? 'active' : ''}`}
           onClick={() => setEngineMode('docker')}
         >
           <Container size={14} className="engine-icon" />
           <span>Docker Engine</span>
           <span className="counter-pill">{dockerLive ? 'LIVE' : 'SANDBOX'} · {containers.filter((c) => c.status === 'running').length}/{containers.length}</span>
+        </button>
+        <button
+          className={`engine-mode-btn ${engineMode === 'kubernetes' ? 'active' : ''}`}
+          onClick={() => setEngineMode('kubernetes')}
+        >
+          <Radio size={14} className="engine-icon" />
+          <span>Kubernetes (K8s)</span>
+          <span className="cluster-badge-healthy">{k8sLive ? 'LIVE' : 'SANDBOX'} · {clusterSummary.status}</span>
         </button>
         <button
           className="log-action-btn"
@@ -386,6 +503,30 @@ export const DockerStudioView: React.FC<DockerStudioViewProps> = ({ workspaceRoo
                   className="k8s-search-input"
                 />
               </div>
+
+              {k8sContexts.length > 0 && (
+                <select
+                  className="ns-select glass-interactive"
+                  value={currentK8sContext}
+                  onChange={async (e) => {
+                    const nextCtx = e.target.value
+                    const res = await dockerService.switchK8sContextAsync(nextCtx)
+                    if (res.ok) {
+                      setCurrentK8sContext(nextCtx)
+                      await syncAllLive()
+                    } else if (res.error) {
+                      setActionBanner(res.error)
+                    }
+                  }}
+                  title="Switch Kubeconfig Context"
+                >
+                  {k8sContexts.map((ctx) => (
+                    <option key={ctx} value={ctx}>
+                      ctx: {ctx}
+                    </option>
+                  ))}
+                </select>
+              )}
 
               <select
                 className="ns-select glass-interactive"
@@ -635,10 +776,10 @@ export const DockerStudioView: React.FC<DockerStudioViewProps> = ({ workspaceRoo
               </div>
             )}
 
-            {/* 5. LIVE POD LOG STREAM */}
+            {/* 5. LIVE POD LOG STREAM & INTERACTIVE SHELL */}
             {k8sTab === 'logs' && (
               <div className="k8s-section logs-full-view">
-                <div className="log-toolbar glass-panel">
+                <div className="log-toolbar glass-panel" style={{ flexWrap: 'wrap', gap: 6 }}>
                   <div className="log-pod-picker">
                     <span className="picker-label">Target Pod:</span>
                     <select
@@ -654,65 +795,115 @@ export const DockerStudioView: React.FC<DockerStudioViewProps> = ({ workspaceRoo
                     </select>
                   </div>
 
-                  <input
-                    type="text"
-                    placeholder="Search logs regex/keyword..."
-                    value={logFilter}
-                    onChange={(e) => setLogFilter(e.target.value)}
-                    className="log-filter-input"
-                  />
+                  <div style={{ display: 'flex', gap: 4 }}>
+                    <button
+                      className={`log-action-btn ${podPanelMode === 'logs' ? 'active' : ''}`}
+                      onClick={() => setPodPanelMode('logs')}
+                    >
+                      Logs
+                    </button>
+                    <button
+                      className={`log-action-btn ${podPanelMode === 'shell' ? 'active' : ''}`}
+                      onClick={() => setPodPanelMode('shell')}
+                      disabled={!k8sLive || !selectedPod}
+                      title={!k8sLive ? 'Connect to live cluster for interactive PTY shell' : 'Open interactive kubectl exec PTY shell'}
+                    >
+                      <Terminal size={11} /> PTY Shell
+                    </button>
+                  </div>
 
-                  <button
-                    className="log-action-btn"
-                    onClick={() => {
-                      if (selectedPod) {
-                        navigator.clipboard.writeText(selectedPod.logs.join('\n'))
-                        setCopied(true)
-                        setTimeout(() => setCopied(false), 1500)
-                      }
-                    }}
-                  >
-                    {copied ? <Check size={11} color="#30D158" /> : <Copy size={11} />} Copy Logs
-                  </button>
-                </div>
-
-                <div className="live-log-terminal glass-panel">
-                  {selectedPod ? (
-                    selectedPod.logs
-                      .filter(matchesLogFilter)
-                      .map((log, i) => (
-                        <div key={i} className="terminal-log-line">
-                          <span className="log-index">{(i + 1).toString().padStart(3, '0')}</span>
-                          <span className="log-text">{log}</span>
-                        </div>
-                      ))
+                  {podPanelMode === 'logs' ? (
+                    <>
+                      <input
+                        type="text"
+                        placeholder="Search logs regex/keyword..."
+                        value={logFilter}
+                        onChange={(e) => setLogFilter(e.target.value)}
+                        className="log-filter-input"
+                      />
+                      <button
+                        className={`log-action-btn ${isFollowingPodLogs ? 'active' : ''}`}
+                        disabled={!k8sLive || !selectedPod}
+                        onClick={() => setIsFollowingPodLogs((v) => !v)}
+                        title={k8sLive ? 'Stream live pod logs (kubectl logs -f)' : 'Requires live cluster'}
+                      >
+                        <Radio size={11} className={isFollowingPodLogs ? 'spin' : ''} /> {isFollowingPodLogs ? 'Following (-f)' : 'Follow (-f)'}
+                      </button>
+                      <button
+                        className="log-action-btn"
+                        onClick={() => {
+                          if (selectedPod) {
+                            navigator.clipboard.writeText(selectedPod.logs.join('\n'))
+                            setCopied(true)
+                            setTimeout(() => setCopied(false), 1500)
+                          }
+                        }}
+                      >
+                        {copied ? <Check size={11} color="#30D158" /> : <Copy size={11} />} Copy Logs
+                      </button>
+                    </>
                   ) : (
-                    <div className="empty-logs">Select a pod to view its container logs.</div>
+                    <button
+                      className="log-action-btn"
+                      onClick={() => setPodShellKey((k) => k + 1)}
+                      style={{ marginLeft: 'auto' }}
+                    >
+                      <RotateCw size={11} /> Reconnect Shell
+                    </button>
                   )}
                 </div>
 
-                {selectedPod && (
-                  <div className="log-controls-bar" style={{ marginTop: 8 }}>
-                    <input
-                      type="text"
-                      className="log-filter-input"
-                      value={execCmd}
-                      onChange={(e) => setExecCmd(e.target.value)}
-                      placeholder="kubectl exec command (e.g. env, ls -la)..."
+                {podPanelMode === 'shell' && selectedPod && k8sLive ? (
+                  <div className="glass-panel" style={{ height: 290, padding: 6, borderRadius: 8 }}>
+                    <InfraPtyTerminal
+                      key={`${selectedPod.id}-${podShellKey}`}
+                      sessionId={`k8s-pty-${selectedPod.id}-${podShellKey}`}
+                      tool="kubectl"
+                      args={['exec', '-it', '-n', selectedPod.namespace || 'default', selectedPod.name, '--', '/bin/sh']}
+                      active={engineMode === 'kubernetes' && k8sTab === 'logs' && podPanelMode === 'shell'}
                     />
-                    <button
-                      className="log-action-btn"
-                      onClick={async () => {
-                        const res = await dockerService.execInPodAsync(selectedPod.id, execCmd)
-                        setExecOutput(res.output)
-                      }}
-                    >
-                      <Terminal size={11} /> Exec in Pod
-                    </button>
                   </div>
-                )}
-                {execOutput && (
-                  <pre className="yaml-preview-box" style={{ maxHeight: 150, marginTop: 6 }}>{execOutput}</pre>
+                ) : (
+                  <>
+                    <div className="live-log-terminal glass-panel">
+                      {selectedPod ? (
+                        selectedPod.logs
+                          .filter(matchesLogFilter)
+                          .map((log, i) => (
+                            <div key={i} className="terminal-log-line">
+                              <span className="log-index">{(i + 1).toString().padStart(3, '0')}</span>
+                              <span className="log-text">{log}</span>
+                            </div>
+                          ))
+                      ) : (
+                        <div className="empty-logs">Select a pod to view its container logs.</div>
+                      )}
+                    </div>
+
+                    {selectedPod && (
+                      <div className="log-controls-bar" style={{ marginTop: 8 }}>
+                        <input
+                          type="text"
+                          className="log-filter-input"
+                          value={execCmd}
+                          onChange={(e) => setExecCmd(e.target.value)}
+                          placeholder="kubectl exec command (e.g. env, ls -la)..."
+                        />
+                        <button
+                          className="log-action-btn"
+                          onClick={async () => {
+                            const res = await dockerService.execInPodAsync(selectedPod.id, execCmd)
+                            setExecOutput(res.output)
+                          }}
+                        >
+                          <Terminal size={11} /> Exec in Pod
+                        </button>
+                      </div>
+                    )}
+                    {execOutput && (
+                      <pre className="yaml-preview-box" style={{ maxHeight: 150, marginTop: 6 }}>{execOutput}</pre>
+                    )}
+                  </>
                 )}
               </div>
             )}
@@ -962,53 +1153,131 @@ export const DockerStudioView: React.FC<DockerStudioViewProps> = ({ workspaceRoo
                   })}
                 </div>
 
-                {/* Container Log Inspector & Exec Console */}
+                {/* Container Log Inspector, PTY Shell & Inspect Workbench */}
                 {selectedContainer && (
                   <div className="container-logs-box glass-panel">
-                    <div className="logs-header">
-                      <span>LOGS: {selectedContainer.name}</span>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <div className="logs-header" style={{ flexWrap: 'wrap', gap: 6 }}>
+                      <span>CONTAINER: {selectedContainer.name}</span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
                         <button
-                          className="log-action-btn"
-                          onClick={async () => {
-                            await dockerService.fetchContainerLogsAsync(selectedContainer.id)
-                            setContainers(dockerService.getContainers())
-                          }}
-                          title="Refresh Container Logs"
+                          className={`log-action-btn ${containerPanelMode === 'logs' ? 'active' : ''}`}
+                          onClick={() => setContainerPanelMode('logs')}
                         >
-                          <RefreshCw size={10} /> Refresh
+                          Logs
                         </button>
+                        <button
+                          className={`log-action-btn ${containerPanelMode === 'shell' ? 'active' : ''}`}
+                          onClick={() => setContainerPanelMode('shell')}
+                          disabled={!dockerLive}
+                          title={!dockerLive ? 'Connect to live Docker daemon for interactive PTY shell' : 'Open interactive docker exec PTY shell'}
+                        >
+                          <Terminal size={10} /> PTY Shell
+                        </button>
+                        <button
+                          className={`log-action-btn ${containerPanelMode === 'inspect' ? 'active' : ''}`}
+                          onClick={() => setContainerPanelMode('inspect')}
+                        >
+                          Inspect
+                        </button>
+                        {containerPanelMode === 'logs' && (
+                          <>
+                            <button
+                              className={`log-action-btn ${isFollowingContainerLogs ? 'active' : ''}`}
+                              disabled={!dockerLive}
+                              onClick={() => setIsFollowingContainerLogs((v) => !v)}
+                              title={dockerLive ? 'Follow live docker logs -f' : 'Requires live daemon'}
+                            >
+                              <Radio size={10} className={isFollowingContainerLogs ? 'spin' : ''} /> {isFollowingContainerLogs ? 'Following' : 'Follow (-f)'}
+                            </button>
+                            <button
+                              className="log-action-btn"
+                              onClick={async () => {
+                                await dockerService.fetchContainerLogsAsync(selectedContainer.id)
+                                setContainers(dockerService.getContainers())
+                              }}
+                              title="Refresh Container Logs"
+                            >
+                              <RefreshCw size={10} /> Refresh
+                            </button>
+                          </>
+                        )}
+                        {containerPanelMode === 'shell' && (
+                          <button
+                            className="log-action-btn"
+                            onClick={() => setContainerShellKey((k) => k + 1)}
+                          >
+                            <RotateCw size={10} /> Reconnect
+                          </button>
+                        )}
                         <span className="logs-status-pill">{selectedContainer.status.toUpperCase()}</span>
                       </div>
                     </div>
-                    <div className="logs-stream">
-                      {selectedContainer.logs.map((log, idx) => (
-                        <div key={idx} className="log-line">
-                          {log}
+
+                    {containerPanelMode === 'logs' && (
+                      <>
+                        <div className="logs-stream">
+                          {selectedContainer.logs.map((log, idx) => (
+                            <div key={idx} className="log-line">
+                              {log}
+                            </div>
+                          ))}
                         </div>
-                      ))}
-                    </div>
-                    <div className="log-controls-bar" style={{ marginTop: 8, display: 'flex', gap: 6 }}>
-                      <input
-                        type="text"
-                        className="log-filter-input"
-                        style={{ flex: 1 }}
-                        value={containerExecCmd}
-                        onChange={(e) => setContainerExecCmd(e.target.value)}
-                        placeholder="docker exec command (e.g. ls -la, env)..."
-                      />
-                      <button
-                        className="log-action-btn"
-                        onClick={async () => {
-                          const res = await dockerService.execInContainerAsync(selectedContainer.id, containerExecCmd)
-                          setContainerExecOut(res.output)
-                        }}
-                      >
-                        <Terminal size={11} /> Exec
-                      </button>
-                    </div>
-                    {containerExecOut && (
-                      <pre className="yaml-preview-box" style={{ maxHeight: 130, marginTop: 6 }}>{containerExecOut}</pre>
+                        <div className="log-controls-bar" style={{ marginTop: 8, display: 'flex', gap: 6 }}>
+                          <input
+                            type="text"
+                            className="log-filter-input"
+                            style={{ flex: 1 }}
+                            value={containerExecCmd}
+                            onChange={(e) => setContainerExecCmd(e.target.value)}
+                            placeholder="docker exec command (e.g. ls -la, env)..."
+                          />
+                          <button
+                            className="log-action-btn"
+                            onClick={async () => {
+                              const res = await dockerService.execInContainerAsync(selectedContainer.id, containerExecCmd)
+                              setContainerExecOut(res.output)
+                            }}
+                          >
+                            <Terminal size={11} /> Exec
+                          </button>
+                        </div>
+                        {containerExecOut && (
+                          <pre className="yaml-preview-box" style={{ maxHeight: 130, marginTop: 6 }}>{containerExecOut}</pre>
+                        )}
+                      </>
+                    )}
+
+                    {containerPanelMode === 'shell' && dockerLive && (
+                      <div style={{ height: 240, marginTop: 6 }}>
+                        <InfraPtyTerminal
+                          key={`${selectedContainer.id}-${containerShellKey}`}
+                          sessionId={`docker-pty-${selectedContainer.id}-${containerShellKey}`}
+                          tool="docker"
+                          args={['exec', '-it', selectedContainer.id, '/bin/sh']}
+                          active={engineMode === 'docker' && dockerTab === 'containers' && containerPanelMode === 'shell'}
+                        />
+                      </div>
+                    )}
+
+                    {containerPanelMode === 'inspect' && (
+                      <div style={{ marginTop: 6, maxHeight: 260, overflowY: 'auto' }}>
+                        {inspectData ? (
+                          <pre className="yaml-preview-box" style={{ margin: 0, fontSize: 11 }}>
+                            {JSON.stringify(
+                              {
+                                Id: selectedContainer.id,
+                                Name: selectedContainer.name,
+                                Image: selectedContainer.image,
+                                ...inspectData,
+                              },
+                              null,
+                              2
+                            )}
+                          </pre>
+                        ) : (
+                          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>Loading inspect metadata...</div>
+                        )}
+                      </div>
                     )}
                   </div>
                 )}
@@ -1066,62 +1335,69 @@ export const DockerStudioView: React.FC<DockerStudioViewProps> = ({ workspaceRoo
             )}
 
             {/* TAB 4: COMPOSE TEMPLATE & RUNNER */}
-            {dockerTab === 'compose' && (() => {
-              const composeYaml =
-                composeMode === 'containers'
-                  ? dockerService.generateComposeFromContainers(
-                      containers,
-                      customComposeSvcName && customComposeSvcImage
-                        ? { name: customComposeSvcName, image: customComposeSvcImage, port: customComposeSvcPort }
-                        : undefined
-                    )
-                  : dockerService.generateComposeTemplate()
-              return (
-                <div className="docker-section compose-section">
-                  <div className="section-toolbar" style={{ flexWrap: 'wrap', gap: 6 }}>
-                    <span className="section-label">DOCKER COMPOSE WORKBENCH</span>
-                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                      <select
-                        value={composeMode}
-                        onChange={(e) => setComposeMode(e.target.value as 'containers' | 'template')}
-                        className="ns-select"
-                        style={{ fontSize: 11 }}
-                      >
-                        <option value="containers">Generate from Active Containers</option>
-                        <option value="template">Full-Stack Starter Template</option>
-                      </select>
-                      <button
-                        className="section-action-btn glass-interactive"
-                        onClick={async () => {
-                          const res = await dockerService.runComposeAsync('up', workspaceRoot)
+            {dockerTab === 'compose' && (
+              <div className="docker-section compose-section">
+                <div className="section-toolbar" style={{ flexWrap: 'wrap', gap: 6 }}>
+                  <span className="section-label">DOCKER COMPOSE WORKBENCH</span>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    <select
+                      value={composeMode}
+                      onChange={(e) => setComposeMode(e.target.value as 'containers' | 'template')}
+                      className="ns-select"
+                      style={{ fontSize: 11 }}
+                    >
+                      <option value="containers">Generate from Active Containers</option>
+                      <option value="template">Full-Stack Starter Template</option>
+                    </select>
+                    <button
+                      className="section-action-btn glass-interactive"
+                      onClick={() => setComposeYamlDraft(computeComposeYaml())}
+                      title="Regenerate Compose YAML from selection"
+                    >
+                      <RotateCw size={11} /> Regenerate
+                    </button>
+                    <button
+                      className="section-action-btn glass-interactive"
+                      onClick={async () => {
+                        try {
+                          const res = await dockerService.runComposeAsync('up', workspaceRoot, composeYamlDraft)
                           setActionBanner(res.output || (res.ok ? 'docker compose up -d succeeded' : 'docker compose up failed'))
                           setContainers(dockerService.getContainers())
-                        }}
-                      >
-                        <Play size={11} /> Compose Up
-                      </button>
-                      <button
-                        className="section-action-btn glass-interactive"
-                        onClick={async () => {
-                          const res = await dockerService.runComposeAsync('down', workspaceRoot)
+                        } catch (err: any) {
+                          setActionBanner(`Compose up error: ${err?.message || String(err)}`)
+                        }
+                      }}
+                    >
+                      <Play size={11} /> Compose Up
+                    </button>
+                    <button
+                      className="section-action-btn glass-interactive"
+                      onClick={async () => {
+                        try {
+                          const res = await dockerService.runComposeAsync('down', workspaceRoot, composeYamlDraft)
                           setActionBanner(res.output || (res.ok ? 'docker compose down succeeded' : 'docker compose down failed'))
                           setContainers(dockerService.getContainers())
-                        }}
-                      >
-                        <Square size={11} /> Compose Down
-                      </button>
-                      <button
-                        className="section-action-btn glass-interactive"
-                        onClick={() => {
-                          navigator.clipboard.writeText(composeYaml)
-                          setCopied(true)
-                          setTimeout(() => setCopied(false), 1800)
-                        }}
-                      >
-                        {copied ? <Check size={11} color="#30D158" /> : <Copy size={11} />} Copy
-                      </button>
-                    </div>
+                        } catch (err: any) {
+                          setActionBanner(`Compose down error: ${err?.message || String(err)}`)
+                        }
+                      }}
+                    >
+                      <Square size={11} /> Compose Down
+                    </button>
+                    <button
+                      className="section-action-btn glass-interactive"
+                      onClick={() => {
+                        try {
+                          void navigator.clipboard?.writeText(composeYamlDraft)
+                        } catch {}
+                        setCopied(true)
+                        setTimeout(() => setCopied(false), 1800)
+                      }}
+                    >
+                      {copied ? <Check size={11} color="#30D158" /> : <Copy size={11} />} Copy
+                    </button>
                   </div>
+                </div>
                   {composeMode === 'containers' && (
                     <div style={{ display: 'flex', gap: 6, marginBottom: 8, flexWrap: 'wrap' }}>
                       <input
@@ -1149,10 +1425,16 @@ export const DockerStudioView: React.FC<DockerStudioViewProps> = ({ workspaceRoo
                     </div>
                   )}
 
-                  <pre className="compose-pre">{composeYaml}</pre>
+                  <textarea
+                    className="compose-pre"
+                    value={composeYamlDraft}
+                    onChange={(e) => setComposeYamlDraft(e.target.value)}
+                    rows={16}
+                    spellCheck={false}
+                    style={{ width: '100%', resize: 'vertical', border: '1px solid rgba(255,255,255,0.12)', outline: 'none' }}
+                  />
                 </div>
-              )
-            })()}
+            )}
 
             {/* TAB 5: DOCKERFILE LINTER */}
             {dockerTab === 'linter' && (

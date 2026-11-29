@@ -912,13 +912,13 @@ export class McpService {
         return { success: res.success, latencyMs: latency, error: res.error }
       }
 
-      // Fallback when running in browser/unit-test without Electron stdio IPC
+      // External stdio/unconnected transports require Electron desktop IPC
       const latency = Date.now() - start
-      server.status = 'connected'
+      server.status = 'error'
       server.latencyMs = latency
-      server.lastActiveAt = Date.now()
+      server.lastError = 'External stdio MCP ping requires Electron desktop runtime.'
       this.notifyServerListeners()
-      return { success: true, latencyMs: latency }
+      return { success: false, latencyMs: latency, error: server.lastError }
     } catch (err: any) {
       const latency = Date.now() - start
       server.status = 'error'

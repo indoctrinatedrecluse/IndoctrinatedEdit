@@ -2162,6 +2162,7 @@ export const App: React.FC = () => {
                 onSelectTab={(tab) => setRightPaneTab(tab)}
                 onClose={() => setIsRightPaneOpen(false)}
                 onOpenLicense={() => setIsLicenseOpen(true)}
+                onOpenAiKeyVault={() => setIsAiKeyVaultOpen(true)}
                 activeFilePath={activeTabId}
                 activeFileName={activeTab?.name || 'untitled.ts'}
                 activeFileContent={currentContent}
@@ -2250,7 +2251,7 @@ export const App: React.FC = () => {
             setIsLicenseOpen(false)
           }
         }}
-        version="6.2.0"
+        version="6.3.0"
         isForceLockout={isLicenseLockout}
       />
 

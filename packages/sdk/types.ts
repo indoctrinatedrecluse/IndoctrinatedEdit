@@ -251,20 +251,34 @@ export interface AiContextMention {
   data?: any
 }
 
+export interface AiAttachmentItem {
+  id?: string
+  type: 'selection' | 'file' | 'problems' | 'terminal' | 'git' | 'workspace' | 'image'
+  fileName?: string
+  code?: string
+  startLine?: number
+  endLine?: number
+  imageDataUrl?: string
+  mimeType?: string
+  meta?: Record<string, any>
+}
+
+export interface AiConversationThread {
+  id: string
+  title: string
+  updatedAt: number
+  messageCount: number
+}
+
 export interface AiChatMessage {
   id: string
   role: 'user' | 'assistant' | 'system'
   content: string
   reasoning?: string
   timestamp: number
-  attachment?: {
-    type: 'selection' | 'file' | 'problems' | 'terminal' | 'git' | 'workspace'
-    fileName?: string
-    code?: string
-    startLine?: number
-    endLine?: number
-    meta?: Record<string, any>
-  }
+  attachment?: AiAttachmentItem
+  attachments?: AiAttachmentItem[]
+  images?: Array<{ dataUrl: string; mimeType: string; name?: string }>
   toolCalls?: AiToolCall[]
   toolResults?: AiToolResult[]
   isAgentTurn?: boolean
@@ -465,6 +479,8 @@ export interface AcpStatusInfo {
   sessionId?: string | null
   cwd?: string
   authMethods?: AcpAuthMethod[]
+  authUrl?: string
+  processAlive?: boolean
   modes?: AcpModeOption[]
   currentModeId?: string
   models?: AcpModelOption[]
