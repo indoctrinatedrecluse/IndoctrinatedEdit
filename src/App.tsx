@@ -2273,7 +2273,7 @@ export const App: React.FC = () => {
             setIsLicenseOpen(false)
           }
         }}
-        version="6.3.1"
+        version="6.3.2"
         isForceLockout={isLicenseLockout}
       />
 

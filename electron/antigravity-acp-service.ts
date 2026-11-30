@@ -4,6 +4,8 @@ import path from 'node:path'
 import readline from 'node:readline'
 import type { IpcMain, BrowserWindow } from 'electron'
 import {
+  AcpActionCategory,
+  AcpApprovalMode,
   AcpAuthMethod,
   AcpBinaryDetection,
   AcpConnectionState,
@@ -53,6 +55,7 @@ const BLOCKED_CMD_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
 
 interface AcpManagedTerminal {
   id: string
+  commandLine: string
   proc: ChildProcess
   output: string
   truncated: boolean
@@ -91,7 +94,77 @@ interface PendingRpc {
 
 interface PendingPermission {
   requestId: string | number
+  request: AcpPermissionRequest
+  category: AcpActionCategory
+  actionKey: string
   resolve: (result: { outcome: { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' } }) => void
+}
+
+/**
+ * Classifies an ACP tool call permission prompt into read, write, command, or other.
+ */
+export function classifyAcpActionCategory(toolCall: Pick<AcpToolCallUpdate, 'kind' | 'title' | 'rawInput'>): AcpActionCategory {
+  const kind = (toolCall.kind || '').toLowerCase().trim()
+  if (kind === 'read' || kind === 'search' || kind === 'think' || kind === 'fetch' || kind === 'list' || kind === 'view') {
+    return 'read'
+  }
+  if (kind === 'edit' || kind === 'write' || kind === 'create' || kind === 'patch') {
+    return 'write'
+  }
+  if (kind === 'execute' || kind === 'command' || kind === 'terminal' || kind === 'shell' || kind === 'bash' || kind === 'run') {
+    return 'command'
+  }
+
+  const raw = toolCall.rawInput || {}
+  if (typeof raw.command === 'string' || typeof raw.cmd === 'string' || typeof raw.script === 'string') {
+    return 'command'
+  }
+
+  const title = (toolCall.title || '').toLowerCase()
+  if (/\b(run|exec(?:ute)?|shell|command|terminal|bash|powershell|npm|yarn|pnpm|git|pytest|cargo|mvn)\b/.test(title)) {
+    return 'command'
+  }
+  if (/\b(write|edit|modify|update|create|save|patch|replace)\b/.test(title)) {
+    return 'write'
+  }
+  if (/\b(read|view|list|search|grep|find|inspect|open|glob)\b/.test(title)) {
+    return 'read'
+  }
+  return 'other'
+}
+
+/**
+ * Evaluates whether an ACP permission category should be auto-approved under the active mode:
+ * - `turbo` (YOLO): reads, writes, commands, and other tool actions are auto-approved.
+ * - `default`: reads and file writes are auto-approved; shell commands & ambiguous/destructive actions prompt.
+ * - `interactive`: prompts on every `session/request_permission`.
+ */
+export function shouldAutoApproveAcpAction(
+  mode: AcpApprovalMode,
+  category: AcpActionCategory
+): boolean {
+  if (mode === 'turbo') return true
+  if (mode === 'default') return category === 'read' || category === 'write'
+  return false
+}
+
+export function pickAllowPermissionOption(
+  options: AcpPermissionOption[],
+  preferAlways: boolean
+): AcpPermissionOption | undefined {
+  if (!Array.isArray(options) || options.length === 0) return undefined
+  if (preferAlways) {
+    return (
+      options.find((o) => o.kind === 'allow_always') ||
+      options.find((o) => o.kind === 'allow_once') ||
+      options.find((o) => o.kind.startsWith('allow'))
+    )
+  }
+  return (
+    options.find((o) => o.kind === 'allow_once') ||
+    options.find((o) => o.kind === 'allow_always') ||
+    options.find((o) => o.kind.startsWith('allow'))
+  )
 }
 
 function isPathBlocked(targetPath: string): boolean {
@@ -265,6 +338,7 @@ export interface AcpConnectOptions {
   cwd?: string
   env?: Record<string, string>
   mcpServers?: AcpMcpServerSpec[]
+  approvalMode?: AcpApprovalMode
 }
 
 /**
@@ -284,6 +358,10 @@ export class AntigravityAcpClient {
   private logs: string[] = []
   private currentCwd: string = process.cwd()
   private currentMcpServers: AcpMcpServerSpec[] = []
+  private approvalMode: AcpApprovalMode = 'interactive'
+  private alwaysAllowedCategories = new Set<AcpActionCategory>()
+  private alwaysAllowedKeys = new Set<string>()
+  private pendingCommandApprovals = 0
   private status: AcpStatusInfo = {
     state: 'disconnected',
     binary: {
@@ -292,6 +370,7 @@ export class AntigravityAcpClient {
       installUrl: ANTIGRAVITY_INSTALL_URL,
     },
     sessionId: null,
+    approvalMode: 'interactive',
   }
 
   public onEvent(listener: (event: AcpStreamEvent) => void): () => void {
@@ -476,9 +555,21 @@ export class AntigravityAcpClient {
     const command = (options.command || 'agy').trim()
     const args = options.args && options.args.length > 0 ? options.args : ['acp']
     const cwd = options.cwd && fs.existsSync(options.cwd) ? options.cwd : process.cwd()
-    this.lastConnectOptions = { command, args, cwd, env: options.env, mcpServers: options.mcpServers }
+    this.approvalMode = options.approvalMode ?? 'interactive'
+    this.alwaysAllowedCategories.clear()
+    this.alwaysAllowedKeys.clear()
+    this.pendingCommandApprovals = 0
+    this.lastConnectOptions = {
+      command,
+      args,
+      cwd,
+      env: options.env,
+      mcpServers: options.mcpServers,
+      approvalMode: this.approvalMode,
+    }
     this.currentCwd = cwd
     this.currentMcpServers = Array.isArray(options.mcpServers) ? options.mcpServers : []
+    this.setStatus({ approvalMode: this.approvalMode })
 
     // Tear down any previous connection cleanly
     await this.disconnect()
@@ -592,9 +683,9 @@ export class AntigravityAcpClient {
           version: (() => {
             try {
               // eslint-disable-next-line @typescript-eslint/no-var-requires
-              return require('electron')?.app?.getVersion?.() || '6.3.1'
+              return require('electron')?.app?.getVersion?.() || '6.3.2'
             } catch {
-              return '6.3.1'
+              return '6.3.2'
             }
           })(),
         },
@@ -794,6 +885,39 @@ export class AntigravityAcpClient {
     this.setStatus({ currentModelId: modelId })
   }
 
+  public setApprovalMode(mode: AcpApprovalMode): AcpApprovalMode {
+    this.approvalMode = mode
+    this.setStatus({ approvalMode: mode })
+    this.appendLog(`Approval mode switched to: ${mode}`)
+
+    // Auto-resolve any queued permission prompts that qualify under the new mode
+    for (const [key, pending] of Array.from(this.pendingPermissions.entries())) {
+      if (
+        shouldAutoApproveAcpAction(mode, pending.category) ||
+        this.alwaysAllowedCategories.has(pending.category) ||
+        this.alwaysAllowedKeys.has(pending.actionKey)
+      ) {
+        const chosen = pickAllowPermissionOption(pending.request.options, mode === 'turbo')
+        if (chosen) {
+          this.pendingPermissions.delete(key)
+          if (pending.category === 'command') {
+            this.pendingCommandApprovals++
+          }
+          pending.resolve({ outcome: { outcome: 'selected', optionId: chosen.optionId } })
+          this.emit({
+            type: 'permission_auto_approved',
+            request: pending.request,
+            category: pending.category,
+            optionId: chosen.optionId,
+            mode,
+          })
+        }
+      }
+    }
+
+    return mode
+  }
+
   /**
    * Resolves a pending `session/request_permission` callback initiated by the ACP agent.
    */
@@ -803,6 +927,13 @@ export class AntigravityAcpClient {
     if (!pending) return false
     this.pendingPermissions.delete(key)
     if (optionId) {
+      const matchedOpt = pending.request.options.find((o) => o.optionId === optionId)
+      if (matchedOpt?.kind === 'allow_always') {
+        this.alwaysAllowedKeys.add(pending.actionKey)
+      }
+      if (pending.category === 'command' && (!matchedOpt || matchedOpt.kind.startsWith('allow'))) {
+        this.pendingCommandApprovals++
+      }
       pending.resolve({ outcome: { outcome: 'selected', optionId } })
     } else {
       pending.resolve({ outcome: { outcome: 'cancelled' } })
@@ -1045,6 +1176,7 @@ export class AntigravityAcpClient {
 
     const managed: AcpManagedTerminal = {
       id: terminalId,
+      commandLine: fullCommand,
       proc: child,
       output: '',
       truncated: false,
@@ -1073,6 +1205,13 @@ export class AntigravityAcpClient {
       managed.exited = true
       managed.exitCode = exitCode
       managed.signal = signal
+      this.emit({
+        type: 'terminal_executed',
+        terminalId,
+        command: fullCommand,
+        exitCode,
+        output: managed.output.slice(-2000),
+      })
       for (const waiter of managed.exitWaiters) {
         waiter({ exitCode, signal })
       }
@@ -1120,8 +1259,44 @@ export class AntigravityAcpClient {
           options,
         }
 
+        const category = classifyAcpActionCategory(toolCall)
+        const actionKey = `${category}:${toolCall.title.toLowerCase().trim()}`
+
+        const autoApprove =
+          shouldAutoApproveAcpAction(this.approvalMode, category) ||
+          this.alwaysAllowedCategories.has(category) ||
+          this.alwaysAllowedKeys.has(actionKey)
+
+        if (autoApprove) {
+          const chosen = pickAllowPermissionOption(options, this.approvalMode === 'turbo')
+          const optionId = chosen?.optionId || options[0]?.optionId || 'allow_once'
+          if (category === 'command') {
+            this.pendingCommandApprovals++
+          }
+          this.appendLog(`[approval:${this.approvalMode}] Auto-approved ${category}: ${toolCall.title}`)
+          this.emit({
+            type: 'permission_auto_approved',
+            request,
+            category,
+            optionId,
+            mode: this.approvalMode,
+          })
+          this.writeJson({
+            jsonrpc: '2.0',
+            id,
+            result: { outcome: { outcome: 'selected', optionId } },
+          })
+          return
+        }
+
         const result = await new Promise<{ outcome: { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' } }>((resolve) => {
-          this.pendingPermissions.set(String(id), { requestId: id, resolve })
+          this.pendingPermissions.set(String(id), {
+            requestId: id,
+            request,
+            category,
+            actionKey,
+            resolve,
+          })
           this.emit({ type: 'permission_request', request })
         })
 
@@ -1142,6 +1317,12 @@ export class AntigravityAcpClient {
           const endIdx = typeof params.limit === 'number' ? startIdx + Number(params.limit) : lines.length
           content = lines.slice(startIdx, endIdx).join('\n')
         }
+        this.emit({
+          type: 'file_read',
+          path: resolved,
+          line: typeof params.line === 'number' ? Number(params.line) : undefined,
+          limit: typeof params.limit === 'number' ? Number(params.limit) : undefined,
+        })
         this.writeJson({ jsonrpc: '2.0', id, result: { content } })
         return
       }
@@ -1169,6 +1350,62 @@ export class AntigravityAcpClient {
       }
 
       if (method === 'terminal/create') {
+        const cmd = String(params.command || '').trim()
+        const args: string[] = Array.isArray(params.args) ? params.args.map(String) : []
+        const fullCmd = [cmd, ...args].join(' ').trim()
+
+        // In default mode, if an ACP server invokes terminal/create directly without a prior
+        // session/request_permission confirmation, prompt the user before spawning the command.
+        if (this.approvalMode === 'default') {
+          const cmdKey = `command:${fullCmd.toLowerCase()}`
+          if (this.pendingCommandApprovals > 0) {
+            this.pendingCommandApprovals--
+          } else if (!this.alwaysAllowedKeys.has(cmdKey) && !this.alwaysAllowedCategories.has('command')) {
+            const safety = validateAcpCommand(fullCmd)
+            if (!safety.safe) {
+              throw new Error(safety.reason || `Blocked unsafe command: "${fullCmd}"`)
+            }
+            const permReq: AcpPermissionRequest = {
+              requestId: `term-perm-${id}`,
+              sessionId: String(params.sessionId || this.status.sessionId || ''),
+              toolCall: {
+                toolCallId: `term-perm-${id}`,
+                title: `Run command: ${fullCmd}`,
+                kind: 'execute',
+                status: 'pending',
+                rawInput: { command: cmd, args, cwd: params.cwd || this.currentCwd },
+              },
+              options: [
+                { optionId: 'allow_once', name: 'Allow Once', kind: 'allow_once' },
+                { optionId: 'allow_always', name: 'Allow Always', kind: 'allow_always' },
+                { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+              ],
+            }
+
+            const decision = await new Promise<{ outcome: { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' } }>((resolve) => {
+              this.pendingPermissions.set(String(permReq.requestId), {
+                requestId: permReq.requestId,
+                request: permReq,
+                category: 'command',
+                actionKey: cmdKey,
+                resolve,
+              })
+              this.emit({ type: 'permission_request', request: permReq })
+            })
+
+            const chosenId = decision.outcome.outcome === 'selected' ? decision.outcome.optionId : null
+            const chosenOpt = chosenId ? permReq.options.find((o) => o.optionId === chosenId) : undefined
+            if (!chosenId || chosenOpt?.kind.startsWith('reject')) {
+              throw new Error(`Command execution rejected by user: ${fullCmd}`)
+            }
+            if (chosenOpt?.kind === 'allow_always') {
+              this.alwaysAllowedKeys.add(cmdKey)
+            }
+            // Consume token added by respondPermission since we're proceeding immediately
+            if (this.pendingCommandApprovals > 0) this.pendingCommandApprovals--
+          }
+        }
+
         const result = this.createManagedTerminal(params)
         this.writeJson({ jsonrpc: '2.0', id, result })
         return
@@ -1323,6 +1560,10 @@ export function setupAntigravityAcpIPC(
   ipcMain.handle('antigravity:setModel', async (_, modelId: string) => {
     await antigravityAcpClient.setModel(modelId)
     return true
+  })
+
+  ipcMain.handle('antigravity:setApprovalMode', async (_, mode: AcpApprovalMode) => {
+    return antigravityAcpClient.setApprovalMode(mode)
   })
 
   ipcMain.handle('antigravity:respondPermission', async (_, requestId: string | number, optionId: string | null) => {

@@ -12,7 +12,7 @@ interface AboutModalProps {
 export const AboutModal: React.FC<AboutModalProps> = ({
   isOpen,
   onClose,
-  version = '6.3.1',
+  version = '6.3.2',
 }) => {
   // Close on Escape key
   useEffect(() => {

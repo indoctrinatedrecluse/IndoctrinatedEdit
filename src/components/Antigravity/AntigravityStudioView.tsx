@@ -34,6 +34,11 @@ import {
   FileText,
   FolderSearch,
   Bot,
+  Zap,
+  Shield,
+  Eye,
+  FileEdit,
+  Activity,
 } from 'lucide-react'
 import { AntigravityIcon } from '../Brand/AntigravityIcon'
 import { antigravityAcpService, DEFAULT_ACP_PROFILES } from '../../services/antigravityAcpService'
@@ -43,6 +48,7 @@ import { AiCheckpointService, AiCheckpoint } from '../../services/aiCheckpointSe
 import {
   AcpAgentPresetId,
   AcpAgentProfile,
+  AcpApprovalMode,
   AcpPermissionRequest,
   AcpPlanEntry,
   AcpSlashCommand,
@@ -51,7 +57,7 @@ import {
   AcpToolCallUpdate,
 } from '@sdk/types'
 import { SelectionInfo } from '../Editor/EditorHost'
-import { escapeHtml, sanitizeHtml } from '../../utils/security'
+import { renderMarkdownBlock, splitMarkdownSegments } from '../../utils/markdownRenderer'
 import './AntigravityStudioView.css'
 
 export interface AntigravityStudioViewProps {
@@ -68,12 +74,40 @@ export interface AntigravityStudioViewProps {
   onClose?: () => void
 }
 
+interface RecordedFileActivity {
+  path: string
+  kind: 'read' | 'write'
+  isNewFile?: boolean
+  addedLines?: number
+  removedLines?: number
+  count: number
+  checkpointId?: string
+  timestamp: number
+}
+
+interface RecordedCommandActivity {
+  id: string
+  command: string
+  exitCode?: number | null
+  autoApproved?: boolean
+}
+
+interface TurnActivityCatalog {
+  filesRead: RecordedFileActivity[]
+  filesWritten: RecordedFileActivity[]
+  commandsRun: RecordedCommandActivity[]
+  autoApprovedCount: number
+  startedAt: number
+  completedAt?: number
+}
+
 interface StudioMessage {
   id: string
   role: 'user' | 'assistant'
   content: string
   thought?: string
   toolCalls?: AcpToolCallUpdate[]
+  activity?: TurnActivityCatalog
   attachedContextLabel?: string
   timestamp: number
   isStreaming?: boolean
@@ -92,17 +126,134 @@ const persistedAcpUiState: {
   pendingPermissions: [],
 }
 
-function renderSafeInlineMarkdown(line: string): string {
-  const html = escapeHtml(line)
-    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-    .replace(/\*(.+?)\*/g, '<em>$1</em>')
-    .replace(/`([^`]+)`/g, '<code class="ag-inline-code">$1</code>')
-  return sanitizeHtml(html)
-}
+const QUICK_STARTER_PROMPTS = [
+  'Analyze the workspace architecture and key modules',
+  'Find and fix any bugs or type issues in the current file',
+  'Write unit tests for the current component or service',
+  'Summarize recent changes and suggest improvements',
+]
 
 const getBaseName = (p?: string): string => {
   if (!p) return ''
   return p.split(/[/\\]/).pop() || p
+}
+
+function createEmptyActivity(): TurnActivityCatalog {
+  return {
+    filesRead: [],
+    filesWritten: [],
+    commandsRun: [],
+    autoApprovedCount: 0,
+    startedAt: Date.now(),
+  }
+}
+
+function computeLineDelta(beforeText: string, afterText: string): { added: number; removed: number } {
+  const beforeLines = beforeText ? beforeText.split(/\r?\n/) : []
+  const afterLines = afterText ? afterText.split(/\r?\n/) : []
+  const beforeFreq = new Map<string, number>()
+  for (const l of beforeLines) {
+    beforeFreq.set(l, (beforeFreq.get(l) || 0) + 1)
+  }
+  let kept = 0
+  for (const l of afterLines) {
+    const cnt = beforeFreq.get(l) || 0
+    if (cnt > 0) {
+      beforeFreq.set(l, cnt - 1)
+      kept++
+    }
+  }
+  return {
+    added: Math.max(0, afterLines.length - kept),
+    removed: Math.max(0, beforeLines.length - kept),
+  }
+}
+
+function normalizePathKey(filePath: string): string {
+  return filePath.replace(/\\/g, '/').toLowerCase()
+}
+
+function upsertFileActivity(
+  list: RecordedFileActivity[],
+  entry: Omit<RecordedFileActivity, 'count' | 'timestamp'>
+): RecordedFileActivity[] {
+  const key = normalizePathKey(entry.path)
+  const idx = list.findIndex((item) => normalizePathKey(item.path) === key)
+  if (idx >= 0) {
+    const prev = list[idx]
+    return list.map((item, i) =>
+      i === idx
+        ? {
+            ...prev,
+            ...entry,
+            isNewFile: prev.isNewFile || entry.isNewFile,
+            addedLines: (prev.addedLines || 0) + (entry.addedLines || 0),
+            removedLines: (prev.removedLines || 0) + (entry.removedLines || 0),
+            checkpointId: entry.checkpointId || prev.checkpointId,
+            count: prev.count + 1,
+            timestamp: Date.now(),
+          }
+        : item
+    )
+  }
+  return [...list, { ...entry, count: 1, timestamp: Date.now() }]
+}
+
+function catalogToolCallIntoActivity(
+  activity: TurnActivityCatalog,
+  tc: Partial<AcpToolCallUpdate>
+): TurnActivityCatalog {
+  const kind = (tc.kind || '').toLowerCase()
+  const locations = Array.isArray(tc.locations) ? tc.locations : []
+  let filesRead = activity.filesRead
+  let filesWritten = activity.filesWritten
+  let commandsRun = activity.commandsRun
+
+  if (kind === 'read' || kind === 'search' || kind === 'view') {
+    for (const loc of locations) {
+      if (loc.path) {
+        filesRead = upsertFileActivity(filesRead, { path: loc.path, kind: 'read' })
+      }
+    }
+  } else if (kind === 'edit' || kind === 'write' || kind === 'create') {
+    for (const loc of locations) {
+      if (loc.path) {
+        filesWritten = upsertFileActivity(filesWritten, { path: loc.path, kind: 'write' })
+      }
+    }
+  } else if (kind === 'execute' || kind === 'command' || kind === 'terminal' || kind === 'shell') {
+    const cmdId = String(tc.toolCallId || `cmd-${Date.now()}`)
+    const rawCmd =
+      (tc.rawInput && (tc.rawInput.command || tc.rawInput.cmd)) ||
+      tc.title ||
+      'Command'
+    if (!commandsRun.some((c) => c.id === cmdId)) {
+      commandsRun = [...commandsRun, { id: cmdId, command: String(rawCmd) }]
+    }
+  }
+
+  // Extract file edits from diff content blocks even if toolCall.kind wasn't set
+  if (Array.isArray(tc.content)) {
+    for (const blk of tc.content) {
+      if (blk.type === 'diff' && blk.path) {
+        const delta = computeLineDelta(blk.oldText || '', blk.newText || '')
+        filesWritten = upsertFileActivity(filesWritten, {
+          path: blk.path,
+          kind: 'write',
+          isNewFile: blk.oldText === null || blk.oldText === '',
+          addedLines: delta.added,
+          removedLines: delta.removed,
+        })
+      }
+    }
+  }
+
+  return {
+    ...activity,
+    filesRead,
+    filesWritten,
+    commandsRun,
+  }
 }
 
 export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
@@ -168,6 +319,12 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
   const [expandedToolDetails, setExpandedToolDetails] = useState<Record<string, boolean>>({})
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
+  const [approvalMode, setApprovalMode] = useState<AcpApprovalMode>(() =>
+    antigravityAcpService.getApprovalMode()
+  )
+  const approvalModeRef = useRef<AcpApprovalMode>(approvalMode)
+  approvalModeRef.current = approvalMode
+  const [expandedSummaries, setExpandedSummaries] = useState<Record<string, boolean>>({})
 
   const activeAssistantIdRef = useRef<string | null>(null)
   const messagesContainerRef = useRef<HTMLDivElement>(null)
@@ -206,6 +363,7 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
       if (!mounted) return
       setStatus(next)
       if (next.commands) setSlashCommands(next.commands)
+      if (next.approvalMode) setApprovalMode(next.approvalMode)
     })
 
     const unsubEvent = antigravityAcpService.onEvent((event: AcpStreamEvent) => {
@@ -226,6 +384,27 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
         return
       }
 
+      if (event.type === 'permission_auto_approved') {
+        setPendingPermissions((prev) => prev.filter((p) => p.requestId !== event.request.requestId))
+        const targetId = activeAssistantIdRef.current
+        if (targetId) {
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.id !== targetId) return m
+              const act = m.activity || createEmptyActivity()
+              return {
+                ...m,
+                activity: {
+                  ...act,
+                  autoApprovedCount: act.autoApprovedCount + 1,
+                },
+              }
+            })
+          )
+        }
+        return
+      }
+
       if (event.type === 'plan') {
         setPlanEntries(event.entries)
         return
@@ -236,15 +415,111 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
         return
       }
 
+      if (event.type === 'file_read') {
+        const targetId = activeAssistantIdRef.current
+        if (targetId) {
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.id !== targetId) return m
+              const act = m.activity || createEmptyActivity()
+              return {
+                ...m,
+                activity: {
+                  ...act,
+                  filesRead: upsertFileActivity(act.filesRead, {
+                    path: event.path,
+                    kind: 'read',
+                  }),
+                },
+              }
+            })
+          )
+        }
+        return
+      }
+
+      if (event.type === 'terminal_executed') {
+        const targetId = activeAssistantIdRef.current
+        if (targetId) {
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.id !== targetId) return m
+              const act = m.activity || createEmptyActivity()
+              const idx = act.commandsRun.findIndex((c) => c.id === event.terminalId)
+              const nextCmd: RecordedCommandActivity = {
+                id: event.terminalId,
+                command: event.command,
+                exitCode: event.exitCode,
+                autoApproved: approvalModeRef.current === 'turbo',
+              }
+              const nextCommands =
+                idx >= 0
+                  ? act.commandsRun.map((c, i) => (i === idx ? { ...c, ...nextCmd } : c))
+                  : [...act.commandsRun, nextCmd]
+              return {
+                ...m,
+                activity: {
+                  ...act,
+                  commandsRun: nextCommands,
+                },
+              }
+            })
+          )
+        }
+        return
+      }
+
       if (event.type === 'file_written') {
-        // Record a shadow checkpoint for 1-click rollback & sync editor buffer
+        const targetId = activeAssistantIdRef.current
+        const delta = computeLineDelta(event.beforeContent, event.afterContent)
+        if (targetId) {
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.id !== targetId) return m
+              const act = m.activity || createEmptyActivity()
+              return {
+                ...m,
+                activity: {
+                  ...act,
+                  filesWritten: upsertFileActivity(act.filesWritten, {
+                    path: event.path,
+                    kind: 'write',
+                    isNewFile: event.isNewFile,
+                    addedLines: delta.added,
+                    removedLines: delta.removed,
+                  }),
+                },
+              }
+            })
+          )
+        }
+
+        // Record a shadow checkpoint for 1-click rollback & link its ID into activity telemetry
         void AiCheckpointService.recordSnapshot({
           toolCallId: `acp-write-${Date.now()}`,
           filePath: event.path,
           newContent: event.afterContent,
           description: `ACP ${event.isNewFile ? 'Created' : 'Edited'} ${getBaseName(event.path)}`,
           currentContentResolver: async () => (event.isNewFile ? null : event.beforeContent),
+        }).then((cp) => {
+          if (!mounted || !targetId || !cp?.id) return
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.id !== targetId || !m.activity) return m
+              const key = normalizePathKey(event.path)
+              return {
+                ...m,
+                activity: {
+                  ...m.activity,
+                  filesWritten: m.activity.filesWritten.map((fw) =>
+                    normalizePathKey(fw.path) === key ? { ...fw, checkpointId: cp.id } : fw
+                  ),
+                },
+              }
+            })
+          )
         })
+
         if (onApplyFileEditRef.current) {
           void onApplyFileEditRef.current(event.path, event.afterContent)
         }
@@ -261,7 +536,16 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
         if (targetId) {
           setMessages((prev) =>
             prev.map((m) =>
-              m.id === targetId ? { ...m, isStreaming: false, stopReason: event.stopReason } : m
+              m.id === targetId
+                ? {
+                    ...m,
+                    isStreaming: false,
+                    stopReason: event.stopReason,
+                    activity: m.activity
+                      ? { ...m.activity, completedAt: m.activity.completedAt || Date.now() }
+                      : { ...createEmptyActivity(), completedAt: Date.now() },
+                  }
+                : m
             )
           )
         }
@@ -287,11 +571,16 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
             if (m.id !== targetId) return m
             const existing = m.toolCalls || []
             const idx = existing.findIndex((t) => t.toolCallId === event.toolCall.toolCallId)
+            const merged =
+              idx >= 0
+                ? { ...existing[idx], ...event.toolCall }
+                : event.toolCall
             const nextCalls =
               idx >= 0
-                ? existing.map((t, i) => (i === idx ? { ...t, ...event.toolCall } : t))
-                : [...existing, event.toolCall]
-            return { ...m, toolCalls: nextCalls }
+                ? existing.map((t, i) => (i === idx ? merged : t))
+                : [...existing, merged]
+            const nextActivity = catalogToolCallIntoActivity(m.activity || createEmptyActivity(), merged)
+            return { ...m, toolCalls: nextCalls, activity: nextActivity }
           })
         )
       } else if (event.type === 'tool_call_update') {
@@ -300,23 +589,20 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
             if (m.id !== targetId) return m
             const existing = m.toolCalls || []
             const idx = existing.findIndex((t) => t.toolCallId === event.toolCall.toolCallId)
-            if (idx >= 0) {
-              const nextCalls = existing.map((t, i) =>
-                i === idx ? { ...t, ...event.toolCall } : t
-              )
-              return { ...m, toolCalls: nextCalls }
-            }
-            return {
-              ...m,
-              toolCalls: [
-                ...existing,
-                {
-                  title: event.toolCall.title || 'Agent Action',
-                  status: event.toolCall.status || 'in_progress',
-                  ...event.toolCall,
-                },
-              ],
-            }
+            const merged: AcpToolCallUpdate =
+              idx >= 0
+                ? { ...existing[idx], ...event.toolCall }
+                : {
+                    title: event.toolCall.title || 'Agent Action',
+                    status: event.toolCall.status || 'in_progress',
+                    ...event.toolCall,
+                  }
+            const nextCalls =
+              idx >= 0
+                ? existing.map((t, i) => (i === idx ? merged : t))
+                : [...existing, merged]
+            const nextActivity = catalogToolCallIntoActivity(m.activity || createEmptyActivity(), merged)
+            return { ...m, toolCalls: nextCalls, activity: nextActivity }
           })
         )
       }
@@ -446,6 +732,16 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
     }
   }, [isConnected, workspaceRoot])
 
+  const handleChangeApprovalMode = useCallback(async (nextMode: AcpApprovalMode) => {
+    setApprovalMode(nextMode)
+    try {
+      const applied = await antigravityAcpService.setApprovalMode(nextMode)
+      setApprovalMode(applied)
+    } catch (err: any) {
+      setActionError(err?.message || 'Failed to switch ACP approval mode.')
+    }
+  }, [])
+
   const handleRollbackCheckpoint = async (checkpointId: string) => {
     try {
       await AiCheckpointService.rollbackCheckpoint(checkpointId, async (filePath, content) => {
@@ -494,11 +790,12 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
     }
   }
 
-  const handleSendPrompt = async () => {
-    const trimmed = inputPrompt.trim()
+  const handleSendPrompt = async (overridePrompt?: string) => {
+    const trimmed = (overridePrompt !== undefined ? overridePrompt : inputPrompt).trim()
     if (!trimmed || isStreaming || !isConnected) return
 
     setActionError(null)
+    setSlashSelectedIdx(0)
     let fullPrompt = trimmed
     let attachedContextLabel: string | undefined
 
@@ -508,16 +805,18 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
       fullPrompt = `[Project Guidelines from ${workspaceRules.fileName}]:\n${workspaceRules.content.slice(0, 4000)}\n\n${fullPrompt}`
     }
 
-    if (attachMode === 'selection' && currentSelection?.text) {
-      attachedContextLabel = `${getBaseName(activeFileName)} (L${currentSelection.startLine}-${currentSelection.endLine})`
-      fullPrompt = `${fullPrompt}\n\nSelected code from \`${activeFileName || 'active file'}\` (lines ${currentSelection.startLine}-${currentSelection.endLine}):\n\`\`\`\n${currentSelection.text}\n\`\`\``
-    } else if (attachMode === 'file' && activeFileContent) {
-      attachedContextLabel = getBaseName(activeFileName) || 'Active File'
-      const optimized =
-        activeFileContent.length > 24000
-          ? AiTokenizer.optimizeContextSnippet(activeFileContent, 12000).content
-          : activeFileContent
-      fullPrompt = `${fullPrompt}\n\nActive file \`${activeFileName || 'untitled'}\`:\n\`\`\`\n${optimized}\n\`\`\``
+    if (overridePrompt === undefined) {
+      if (attachMode === 'selection' && currentSelection?.text) {
+        attachedContextLabel = `${getBaseName(activeFileName)} (L${currentSelection.startLine}-${currentSelection.endLine})`
+        fullPrompt = `${fullPrompt}\n\nSelected code from \`${activeFileName || 'active file'}\` (lines ${currentSelection.startLine}-${currentSelection.endLine}):\n\`\`\`\n${currentSelection.text}\n\`\`\``
+      } else if (attachMode === 'file' && activeFileContent) {
+        attachedContextLabel = getBaseName(activeFileName) || 'Active File'
+        const optimized =
+          activeFileContent.length > 24000
+            ? AiTokenizer.optimizeContextSnippet(activeFileContent, 12000).content
+            : activeFileContent
+        fullPrompt = `${fullPrompt}\n\nActive file \`${activeFileName || 'untitled'}\`:\n\`\`\`\n${optimized}\n\`\`\``
+      }
     }
 
     const userMsg: StudioMessage = {
@@ -535,20 +834,34 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
       content: '',
       thought: '',
       toolCalls: [],
+      activity: createEmptyActivity(),
       timestamp: Date.now() + 1,
       isStreaming: true,
     }
 
     activeAssistantIdRef.current = assistantId
     setMessages((prev) => [...prev, userMsg, assistantMsg])
-    setInputPrompt('')
-    setAttachMode('none')
+    if (overridePrompt === undefined) {
+      setInputPrompt('')
+      setAttachMode('none')
+    }
     setIsStreaming(true)
 
     try {
       const res = await antigravityAcpService.sendPrompt(fullPrompt)
       setMessages((prev) =>
-        prev.map((m) => (m.id === assistantId ? { ...m, isStreaming: false, stopReason: res?.stopReason } : m))
+        prev.map((m) =>
+          m.id === assistantId
+            ? {
+                ...m,
+                isStreaming: false,
+                stopReason: res?.stopReason,
+                activity: m.activity
+                  ? { ...m.activity, completedAt: m.activity.completedAt || Date.now() }
+                  : { ...createEmptyActivity(), completedAt: Date.now() },
+              }
+            : m
+        )
       )
     } catch (err: any) {
       const errText = err?.message || String(err)
@@ -558,6 +871,9 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
             ? {
                 ...m,
                 isStreaming: false,
+                activity: m.activity
+                  ? { ...m.activity, completedAt: m.activity.completedAt || Date.now() }
+                  : { ...createEmptyActivity(), completedAt: Date.now() },
                 content: m.content
                   ? `${m.content}\n\n*(ACP Error: ${errText})*`
                   : `⚠️ **ACP Error**: ${errText}`,
@@ -669,6 +985,21 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
     )
   }
 
+  const handleProseClick = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      const target = e.target as HTMLElement
+      const fileChip = target.closest('[data-file-path]') as HTMLElement | null
+      if (fileChip) {
+        const filePath = fileChip.getAttribute('data-file-path')
+        const lineStr = fileChip.getAttribute('data-line')
+        if (filePath) {
+          onOpenFile?.(filePath, lineStr ? Number(lineStr) : undefined)
+        }
+      }
+    },
+    [onOpenFile]
+  )
+
   const renderMarkdownContent = (msg: StudioMessage) => {
     if (!msg.content) {
       if (msg.isStreaming && (!msg.toolCalls || msg.toolCalls.length === 0)) {
@@ -682,27 +1013,24 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
       return null
     }
 
-    const segments = msg.content.split(/(```[\s\S]*?```)/g)
+    const segments = splitMarkdownSegments(msg.content)
     return (
-      <div className="ag-msg-body">
+      <div className="ag-msg-body" onClick={handleProseClick}>
         {segments.map((seg, idx) => {
-          if (seg.startsWith('```') && seg.endsWith('```')) {
-            const firstNewline = seg.indexOf('\n')
-            const lang = firstNewline > 3 ? seg.slice(3, firstNewline).trim() : 'code'
-            const code = firstNewline > -1 ? seg.slice(firstNewline + 1, -3) : seg.slice(3, -3)
+          if (seg.type === 'code') {
             const blockId = `${msg.id}-code-${idx}`
-
             return (
               <div key={blockId} className="ag-code-card">
                 <div className="ag-code-header">
                   <span className="ag-code-lang">
                     <Code2 size={11} />
-                    {lang || 'code'}
+                    {seg.lang || 'code'}
+                    {seg.isStreamingUnclosed && <span className="ag-streaming-code-tag">streaming</span>}
                   </span>
                   <div className="ag-code-actions">
                     <button
                       className="ag-code-btn glass-interactive"
-                      onClick={() => handleCopy(code, blockId)}
+                      onClick={() => handleCopy(seg.content, blockId)}
                       title="Copy code"
                     >
                       {copiedId === blockId ? <Check size={11} /> : <Copy size={11} />}
@@ -711,7 +1039,7 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
                     {onInsertAtCursor && (
                       <button
                         className="ag-code-btn glass-interactive"
-                        onClick={() => onInsertAtCursor(code)}
+                        onClick={() => onInsertAtCursor(seg.content)}
                         title="Insert at cursor"
                       >
                         <ArrowDownToLine size={11} />
@@ -721,7 +1049,7 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
                     {onReplaceSelection && currentSelection?.text && (
                       <button
                         className="ag-code-btn glass-interactive"
-                        onClick={() => onReplaceSelection(code)}
+                        onClick={() => onReplaceSelection(seg.content)}
                         title="Replace active selection"
                       >
                         <Replace size={11} />
@@ -731,21 +1059,18 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
                   </div>
                 </div>
                 <pre className="ag-code-pre custom-scrollbar">
-                  <code>{code}</code>
+                  <code>{seg.content}</code>
                 </pre>
               </div>
             )
           }
 
           return (
-            <div key={idx} className="ag-text-segment">
-              {seg.split('\n').map((line, lIdx, arr) => (
-                <React.Fragment key={lIdx}>
-                  <span dangerouslySetInnerHTML={{ __html: renderSafeInlineMarkdown(line) }} />
-                  {lIdx < arr.length - 1 && <br />}
-                </React.Fragment>
-              ))}
-            </div>
+            <div
+              key={idx}
+              className="ag-text-segment ag-md-prose"
+              dangerouslySetInnerHTML={{ __html: renderMarkdownBlock(seg.content) }}
+            />
           )
         })}
       </div>
@@ -770,6 +1095,10 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
 
   return (
     <div className="ag-studio-root">
+      {/* Liquid Glass Specular Ambient Orbs */}
+      <div className="ag-ambient-orb orb-1" aria-hidden="true" />
+      <div className="ag-ambient-orb orb-2" aria-hidden="true" />
+
       {/* Liquid Glass Header — Consistent with AI Chat Panel */}
       <div className="ag-header">
         <div className="ag-header-left">
@@ -844,12 +1173,41 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
         </div>
       </div>
 
-      {/* Mode / Model Sub-Bar when agent advertises modes or models */}
-      {isConnected && ((status.modes && status.modes.length > 0) || (status.models && status.models.length > 0)) && (
+      {/* Operation Mode & Agent Mode/Model Sub-Bar */}
+      {isConnected && (
         <div className="ag-controls-bar">
+          <div className="ag-mode-switcher" role="group" aria-label="ACP Execution Policy">
+            <button
+              type="button"
+              className={`ag-mode-pill default glass-interactive ${approvalMode === 'default' ? 'active' : ''}`}
+              onClick={() => void handleChangeApprovalMode('default')}
+              title="Default: Reads & file edits auto-allowed; terminal commands require approval"
+            >
+              <Shield size={11} />
+              <span>Default</span>
+            </button>
+            <button
+              type="button"
+              className={`ag-mode-pill turbo glass-interactive ${approvalMode === 'turbo' ? 'active' : ''}`}
+              onClick={() => void handleChangeApprovalMode('turbo')}
+              title="Turbo / YOLO: Pre-approves reads, edits, and commands without prompts"
+            >
+              <Zap size={11} />
+              <span>Turbo</span>
+            </button>
+            <button
+              type="button"
+              className={`ag-mode-pill interactive glass-interactive ${approvalMode === 'interactive' ? 'active' : ''}`}
+              onClick={() => void handleChangeApprovalMode('interactive')}
+              title="Ask All: Prompt before every edit or terminal command"
+            >
+              <ShieldCheck size={11} />
+              <span>Ask</span>
+            </button>
+          </div>
           {status.modes && status.modes.length > 0 && (
             <label className="ag-select-wrap">
-              <span>Mode</span>
+              <span>Agent</span>
               <select
                 value={status.currentModeId || status.modes[0].id}
                 onChange={(e) => void antigravityAcpService.setMode(e.target.value)}
@@ -1382,13 +1740,32 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
           <div className="ag-messages custom-scrollbar" ref={messagesContainerRef}>
             {messages.length === 0 && (
               <div className="ag-empty-chat">
-                <AntigravityIcon size={24} />
+                <div className="ag-empty-orb-icon">
+                  <AntigravityIcon size={26} />
+                </div>
                 <div className="ag-empty-title">Connected via Official ACP</div>
                 <div className="ag-empty-sub">
                   Workspace: <code>{status.cwd || workspaceRoot || 'Active Workspace'}</code>
                 </div>
                 <div className="ag-empty-sub">
-                  Full read/write files, guarded terminal commands, and MCP Studio tools are active for this session.
+                  {approvalMode === 'turbo'
+                    ? '⚡ Turbo / YOLO active: reads, writes & commands execute autonomously.'
+                    : approvalMode === 'default'
+                    ? '🛡️ Default policy: file reads & writes are allowed; commands require your OK.'
+                    : '🔒 Ask policy: every edit and command requests explicit permission.'}
+                </div>
+                <div className="ag-starter-chips">
+                  {QUICK_STARTER_PROMPTS.map((promptText, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      className="ag-starter-chip glass-interactive"
+                      onClick={() => void handleSendPrompt(promptText)}
+                    >
+                      <Sparkles size={11} />
+                      <span>{promptText}</span>
+                    </button>
+                  ))}
                 </div>
               </div>
             )}
@@ -1507,6 +1884,221 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
                     )}
 
                     {renderMarkdownContent(msg)}
+
+                    {/* End-of-Run Telemetry Summary Dropdown (when finished) */}
+                    {!isUser && !msg.isStreaming && (() => {
+                      const act = msg.activity
+                      const filesRead = act?.filesRead || []
+                      const filesWritten = act?.filesWritten || []
+                      const commandsRun = act?.commandsRun || []
+                      const toolCount = msg.toolCalls?.length || 0
+                      const totalEvents =
+                        filesRead.length + filesWritten.length + commandsRun.length + toolCount
+                      if (totalEvents === 0) return null
+
+                      const isSummaryOpen = Boolean(expandedSummaries[msg.id])
+                      const durationSec =
+                        act?.completedAt && act?.startedAt
+                          ? Math.max(0.1, (act.completedAt - act.startedAt) / 1000).toFixed(1)
+                          : null
+                      const totalAdded = filesWritten.reduce((acc, f) => acc + (f.addedLines || 0), 0)
+                      const totalRemoved = filesWritten.reduce((acc, f) => acc + (f.removedLines || 0), 0)
+
+                      return (
+                        <div className="ag-run-summary-card">
+                          <button
+                            type="button"
+                            className="ag-run-summary-header glass-interactive"
+                            onClick={() =>
+                              setExpandedSummaries((prev) => ({
+                                ...prev,
+                                [msg.id]: !isSummaryOpen,
+                              }))
+                            }
+                          >
+                            <div className="ag-run-summary-left">
+                              <Activity size={12} className="ag-summary-accent" />
+                              <span className="ag-run-summary-title">Run Summary</span>
+                              <div className="ag-run-summary-pills">
+                                {filesWritten.length > 0 && (
+                                  <span className="ag-summary-pill write">
+                                    <FileEdit size={10} />
+                                    {filesWritten.length} written
+                                    {(totalAdded > 0 || totalRemoved > 0) && (
+                                      <span className="ag-summary-delta">
+                                        +{totalAdded}/-{totalRemoved}
+                                      </span>
+                                    )}
+                                  </span>
+                                )}
+                                {filesRead.length > 0 && (
+                                  <span className="ag-summary-pill read">
+                                    <Eye size={10} />
+                                    {filesRead.length} read
+                                  </span>
+                                )}
+                                {commandsRun.length > 0 && (
+                                  <span className="ag-summary-pill cmd">
+                                    <Terminal size={10} />
+                                    {commandsRun.length} cmd{commandsRun.length > 1 ? 's' : ''}
+                                  </span>
+                                )}
+                                {toolCount > 0 && (
+                                  <span className="ag-summary-pill tool">
+                                    <Wrench size={10} />
+                                    {toolCount} tool{toolCount > 1 ? 's' : ''}
+                                  </span>
+                                )}
+                                {durationSec && (
+                                  <span className="ag-summary-pill time">{durationSec}s</span>
+                                )}
+                              </div>
+                            </div>
+                            {isSummaryOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                          </button>
+
+                          {isSummaryOpen && (
+                            <div className="ag-run-summary-body">
+                              {filesWritten.length > 0 && (
+                                <div className="ag-summary-section">
+                                  <div className="ag-summary-section-title">
+                                    <FileEdit size={11} />
+                                    <span>Files Modified / Created ({filesWritten.length})</span>
+                                  </div>
+                                  <div className="ag-summary-items">
+                                    {filesWritten.map((fw, fIdx) => (
+                                      <div key={fIdx} className="ag-summary-row">
+                                        <button
+                                          type="button"
+                                          className="ag-summary-file-link glass-interactive"
+                                          onClick={() => onOpenFile?.(fw.path)}
+                                          title={fw.path}
+                                        >
+                                          <FileCode size={11} />
+                                          <span>{getBaseName(fw.path)}</span>
+                                          {fw.isNewFile && <span className="ag-summary-tag new">NEW</span>}
+                                        </button>
+                                        <div className="ag-summary-row-meta">
+                                          {(fw.addedLines || fw.removedLines) ? (
+                                            <span className="ag-diff-counters">
+                                              <span className="added">+{fw.addedLines || 0}</span>
+                                              <span className="removed">-{fw.removedLines || 0}</span>
+                                            </span>
+                                          ) : null}
+                                          {fw.checkpointId && (
+                                            <button
+                                              type="button"
+                                              className="ag-rollback-chip glass-interactive"
+                                              onClick={() => void handleRollbackCheckpoint(fw.checkpointId!)}
+                                              title="Rollback to pre-edit checkpoint"
+                                            >
+                                              <RotateCcw size={10} />
+                                              <span>Rollback</span>
+                                            </button>
+                                          )}
+                                        </div>
+                                      </div>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
+
+                              {filesRead.length > 0 && (
+                                <div className="ag-summary-section">
+                                  <div className="ag-summary-section-title">
+                                    <Eye size={11} />
+                                    <span>Files Inspected ({filesRead.length})</span>
+                                  </div>
+                                  <div className="ag-summary-chip-wrap">
+                                    {filesRead.map((fr, rIdx) => (
+                                      <button
+                                        key={rIdx}
+                                        type="button"
+                                        className="ag-summary-file-link glass-interactive"
+                                        onClick={() => onOpenFile?.(fr.path)}
+                                        title={fr.path}
+                                      >
+                                        <FileCode size={10} />
+                                        <span>{getBaseName(fr.path)}</span>
+                                        {fr.count > 1 && <span className="ag-summary-count">×{fr.count}</span>}
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
+
+                              {commandsRun.length > 0 && (
+                                <div className="ag-summary-section">
+                                  <div className="ag-summary-section-title">
+                                    <Terminal size={11} />
+                                    <span>Commands Executed ({commandsRun.length})</span>
+                                  </div>
+                                  <div className="ag-summary-items">
+                                    {commandsRun.map((cmd) => (
+                                      <div key={cmd.id} className="ag-summary-row cmd-row">
+                                        <code className="ag-summary-cmd">{cmd.command}</code>
+                                        <div className="ag-summary-row-meta">
+                                          {cmd.autoApproved && (
+                                            <span className="ag-summary-tag turbo">AUTO</span>
+                                          )}
+                                          {typeof cmd.exitCode === 'number' && (
+                                            <span
+                                              className={`ag-summary-exit ${
+                                                cmd.exitCode === 0 ? 'ok' : 'err'
+                                              }`}
+                                            >
+                                              exit {cmd.exitCode}
+                                            </span>
+                                          )}
+                                        </div>
+                                      </div>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
+
+                              {msg.toolCalls && msg.toolCalls.length > 0 && (
+                                <div className="ag-summary-section">
+                                  <div className="ag-summary-section-title">
+                                    <Wrench size={11} />
+                                    <span>Tool Calls ({msg.toolCalls.length})</span>
+                                  </div>
+                                  <div className="ag-summary-chip-wrap">
+                                    {msg.toolCalls.map((tc) => (
+                                      <span
+                                        key={tc.toolCallId}
+                                        className={`ag-summary-tool-badge ${tc.status}`}
+                                        title={tc.title}
+                                      >
+                                        {tc.status === 'completed' ? (
+                                          <CheckCircle2 size={10} />
+                                        ) : tc.status === 'failed' ? (
+                                          <XCircle size={10} />
+                                        ) : (
+                                          <Loader2 size={10} />
+                                        )}
+                                        <span>{tc.title}</span>
+                                        {tc.kind && <em>{tc.kind}</em>}
+                                      </span>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
+
+                              {(act?.autoApprovedCount || 0) > 0 && (
+                                <div className="ag-summary-footer-note">
+                                  <Zap size={10} />
+                                  <span>
+                                    {act!.autoApprovedCount} action{act!.autoApprovedCount > 1 ? 's' : ''} auto-approved under{' '}
+                                    <strong>{approvalMode}</strong> mode
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )
+                    })()}
                   </div>
                 </div>
               )

@@ -28,7 +28,7 @@ export function sanitizeHtml(dirty: string): string {
     FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'foreignObject'],
     FORBID_ATTR: ['srcdoc'],
     ALLOWED_URI_REGEXP: SAFE_URI_REGEXP,
-    ADD_ATTR: ['target', 'rel', 'data-heading'],
+    ADD_ATTR: ['target', 'rel', 'data-heading', 'data-file-path', 'data-line', 'checked', 'disabled', 'type'],
   })
 }
 

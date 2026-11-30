@@ -8,6 +8,7 @@
 
 import {
   AcpAgentProfile,
+  AcpApprovalMode,
   AcpBinaryDetection,
   AcpInstallResult,
   AcpMcpServerSpec,
@@ -17,6 +18,7 @@ import {
 import { McpService } from './mcpService'
 
 const STORAGE_KEY_PROFILE = 'indoctrinated_antigravity_acp_profile'
+const STORAGE_KEY_APPROVAL_MODE = 'indoctrinated_antigravity_acp_approval_mode'
 const ANTIGRAVITY_INSTALL_URL = 'https://antigravity.google/docs/cli/reference'
 
 export const DEFAULT_ACP_PROFILES: AcpAgentProfile[] = [
@@ -46,6 +48,7 @@ export const DEFAULT_ACP_PROFILES: AcpAgentProfile[] = [
 
 class AntigravityAcpService {
   private profile: AcpAgentProfile
+  private approvalMode: AcpApprovalMode
   private status: AcpStatusInfo
   private eventListeners = new Set<(event: AcpStreamEvent) => void>()
   private statusListeners = new Set<(status: AcpStatusInfo) => void>()
@@ -53,6 +56,7 @@ class AntigravityAcpService {
 
   constructor() {
     this.profile = this.loadProfile()
+    this.approvalMode = this.loadApprovalMode()
     this.status = {
       state: 'disconnected',
       binary: {
@@ -61,8 +65,23 @@ class AntigravityAcpService {
         installUrl: ANTIGRAVITY_INSTALL_URL,
       },
       sessionId: null,
+      approvalMode: this.approvalMode,
     }
     this.attachIpcEvents()
+  }
+
+  private loadApprovalMode(): AcpApprovalMode {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const raw = localStorage.getItem(STORAGE_KEY_APPROVAL_MODE)
+        if (raw === 'default' || raw === 'turbo' || raw === 'interactive') {
+          return raw
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 'default'
   }
 
   private loadProfile(): AcpAgentProfile {
@@ -284,10 +303,11 @@ class AntigravityAcpService {
       args: this.profile.args,
       cwd,
       mcpServers: this.collectAcpMcpServers(),
+      approvalMode: this.approvalMode,
     })
-    this.status = remote
+    this.status = { ...remote, approvalMode: remote.approvalMode ?? this.approvalMode }
     this.notifyStatus()
-    return remote
+    return this.getStatus()
   }
 
   public async disconnect(): Promise<void> {
@@ -347,6 +367,27 @@ class AntigravityAcpService {
       this.status = { ...this.status, currentModelId: modelId }
       this.notifyStatus()
     }
+  }
+
+  public getApprovalMode(): AcpApprovalMode {
+    return this.approvalMode
+  }
+
+  public async setApprovalMode(mode: AcpApprovalMode): Promise<AcpApprovalMode> {
+    this.approvalMode = mode
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(STORAGE_KEY_APPROVAL_MODE, mode)
+      }
+    } catch {
+      // ignore storage quota errors
+    }
+    this.status = { ...this.status, approvalMode: mode }
+    this.notifyStatus()
+    if (this.isElectronAvailable() && window.electronAPI?.antigravity?.setApprovalMode) {
+      await window.electronAPI.antigravity.setApprovalMode(mode)
+    }
+    return mode
   }
 
   public async respondPermission(requestId: string | number, optionId: string | null): Promise<boolean> {

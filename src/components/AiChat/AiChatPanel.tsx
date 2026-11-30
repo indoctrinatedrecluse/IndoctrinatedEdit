@@ -81,7 +81,7 @@ import {
   stripToolCallBlocks,
 } from '../../services/aiToolsService'
 import { DiagnosticsService } from '../../services/diagnosticsService'
-import { escapeHtml, sanitizeHtml } from '../../utils/security'
+import { renderMarkdownBlock } from '../../utils/markdownRenderer'
 import { notificationService } from '../../services/notificationService'
 import './AiChatPanel.css'
 
@@ -3281,119 +3281,4 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
 
     </aside>
   )
-}
-
-function formatInlineMarkdown(text: string): string {
-  const escaped = escapeHtml(text)
-    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label: string, href: string) => {
-      const m = href.match(/^(.+?)(?::(\d+))?$/)
-      const fp = m?.[1] || href
-      const ln = m?.[2] || ''
-      if (/^https?:\/\//i.test(href)) {
-        return `<a href="${href}" target="_blank" rel="noreferrer">${label}</a>`
-      }
-      return `<a href="#" data-file-path="${fp}" data-line="${ln}" style="color:#64D2FF;text-decoration:underline">${label}</a>`
-    })
-    .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
-    .replace(/~~(.*?)~~/g, '<del>$1</del>')
-    .replace(/\*(.*?)\*/g, '<em>$1</em>')
-    .replace(/`([^`]+)`/g, (_, code: string) => {
-      const pathMatch = code.match(/^([a-zA-Z0-9_./\\-]+\.[a-zA-Z0-9]+)(?::(\d+))?$/)
-      if (pathMatch) {
-        return `<code class="inline-code" data-file-path="${pathMatch[1]}" data-line="${pathMatch[2] || ''}" style="cursor:pointer;text-decoration:underline dotted">${code}</code>`
-      }
-      return `<code class="inline-code">${code}</code>`
-    })
-  return sanitizeHtml(escaped)
-}
-
-function renderMarkdownBlock(markdown: string): string {
-  const lines = markdown.split(/\r?\n/)
-  const html: string[] = []
-  let i = 0
-
-  while (i < lines.length) {
-    const line = lines[i]
-    const trimmed = line.trim()
-
-    if (!trimmed) {
-      i++
-      continue
-    }
-
-    // Headings (# .. ####)
-    const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/)
-    if (hMatch) {
-      const level = Math.min(4, hMatch[1].length)
-      const sizes = ['1.15em', '1.08em', '1.02em', '0.96em']
-      html.push(`<h${level} style="margin:8px 0 4px;font-size:${sizes[level - 1]};font-weight:700">${formatInlineMarkdown(hMatch[2])}</h${level}>`)
-      i++
-      continue
-    }
-
-    // Horizontal rule
-    if (/^[-*_]{3,}$/.test(trimmed)) {
-      html.push('<hr style="border:none;border-top:1px solid rgba(255,255,255,0.12);margin:8px 0" />')
-      i++
-      continue
-    }
-
-    // Blockquote
-    if (trimmed.startsWith('>')) {
-      const quoteLines: string[] = []
-      while (i < lines.length && lines[i].trim().startsWith('>')) {
-        quoteLines.push(formatInlineMarkdown(lines[i].trim().replace(/^>\s?/, '')))
-        i++
-      }
-      html.push(`<blockquote style="border-left:3px solid rgba(100,210,255,0.5);padding-left:10px;margin:6px 0;opacity:0.88">${quoteLines.join('<br/>')}</blockquote>`)
-      continue
-    }
-
-    // Markdown Table
-    if (trimmed.startsWith('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|/.test(lines[i + 1])) {
-      const parseCells = (row: string) =>
-        row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => formatInlineMarkdown(c.trim()))
-      const headers = parseCells(lines[i])
-      i += 2
-      const rows: string[][] = []
-      while (i < lines.length && lines[i].trim().startsWith('|')) {
-        rows.push(parseCells(lines[i]))
-        i++
-      }
-      const thHtml = headers.map((h) => `<th style="text-align:left;padding:4px 8px;border-bottom:1px solid rgba(255,255,255,0.18)">${h}</th>`).join('')
-      const bodyHtml = rows
-        .map((r) => `<tr>${r.map((c) => `<td style="padding:4px 8px;border-bottom:1px solid rgba(255,255,255,0.06)">${c}</td>`).join('')}</tr>`)
-        .join('')
-      html.push(`<table style="width:100%;border-collapse:collapse;font-size:0.92em;margin:6px 0"><thead><tr>${thHtml}</tr></thead><tbody>${bodyHtml}</tbody></table>`)
-      continue
-    }
-
-    // Unordered list
-    if (/^[-*+]\s+/.test(trimmed)) {
-      const items: string[] = []
-      while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())) {
-        items.push(`<li style="margin:2px 0">${formatInlineMarkdown(lines[i].trim().replace(/^[-*+]\s+/, ''))}</li>`)
-        i++
-      }
-      html.push(`<ul style="margin:4px 0 4px 18px;padding:0">${items.join('')}</ul>`)
-      continue
-    }
-
-    // Ordered list
-    if (/^\d+\.\s+/.test(trimmed)) {
-      const items: string[] = []
-      while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
-        items.push(`<li style="margin:2px 0">${formatInlineMarkdown(lines[i].trim().replace(/^\d+\.\s+/, ''))}</li>`)
-        i++
-      }
-      html.push(`<ol style="margin:4px 0 4px 18px;padding:0">${items.join('')}</ol>`)
-      continue
-    }
-
-    // Default paragraph
-    html.push(`<p style="margin:4px 0">${formatInlineMarkdown(line)}</p>`)
-    i++
-  }
-
-  return sanitizeHtml(html.join(''))
 }

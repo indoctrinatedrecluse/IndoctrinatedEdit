@@ -5,6 +5,30 @@ All notable changes to **IndoctrinatedEdit** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [6.3.2] - 2026-11-30
+
+### ✨ Hotfix Release: Antigravity ACP Markdown Renderer, Liquid Glass Chat Polish, Operation Modes & End-of-Run Telemetry Summary
+
+IndoctrinatedEdit **6.3.2** upgrades the official **Antigravity ACP (`agy acp`) Studio** with full structured Markdown rendering, cohesive iOS Liquid Glass styling, configurable ACP approval policies, and per-turn file/command/tool telemetry summaries:
+
+#### 📝 Shared Full-Featured Markdown Response Renderer
+- **Unified Markdown Engine (`src/utils/markdownRenderer.ts`, `src/utils/security.ts`)**: Extracted and expanded a single sanitized Markdown parser shared by both **Antigravity ACP Studio** (`AntigravityStudioView.tsx`) and **AI Multi-Model Assistant** (`AiChatPanel.tsx`).
+- **Complete Syntax & Streaming Support**: Renders `h1`–`h6` headings, GFM tables, blockquotes, horizontal rules, task lists (`- [ ]` / `- [x]`), unordered & ordered lists, bold/italic/strikethrough, external links, unclosed streaming code fences (`streaming` badge), inline code protected from `_` emphasis mangling, and clickable `data-file-path` / `data-line` workspace file chips.
+
+#### 🪟 Liquid Glass Chat Interface Consistency
+- **Cohesive Frosted Surfaces (`AntigravityStudioView.tsx`, `AntigravityStudioView.css`)**: Added ambient specular glow orbs (`.ag-ambient-orb`), multi-layer frosted glass header/sub-bar/message bubbles/composer (`backdrop-filter: blur(...) saturate(...)` with inset top highlights), interactive quick-starter prompt chips (`QUICK_STARTER_PROMPTS`) for new sessions, and rich `.ag-md-prose` formatting.
+
+#### ⚡ Operation & Permission Modes (`Default` vs `Turbo / YOLO` vs `Ask`)
+- **ACP Client Permission Policies (`electron/antigravity-acp-service.ts`, `electron/preload.ts`, `src/services/antigravityAcpService.ts`, `packages/sdk/types.ts`)**:
+  - **Default Mode**: Automatically allows file reads (`fs/read_text_file`, search/view actions) and file writes/edits (`edit`/`write`/`create`) while prompting before terminal commands and ambiguous actions (including a safety fallback on unprompted `terminal/create` calls).
+  - **Turbo (YOLO) Mode**: Pre-approves reads, file edits, terminal commands, and tool calls without user interruption, and immediately flushes any queued permission prompts when toggled mid-run.
+  - **Ask Mode**: Prompts explicitly before edits and commands.
+  - Mode selection persists locally and syncs over IPC via `antigravity:setApprovalMode`.
+
+#### 📊 End-of-Turn File, Command & Tool Call Summary Dropdown
+- **Per-Turn Activity Cataloguing (`AntigravityStudioView.tsx`, `electron/antigravity-acp-service.ts`)**: Emits structured `file_read`, `file_written`, `terminal_executed`, and `permission_auto_approved` ACP telemetry and aggregates every completed assistant turn into a collapsible **Run Summary** dropdown listing modified/created files (with `+added`/`-removed` line deltas, click-to-open, and 1-click shadow checkpoint **Rollback**), inspected files with read counts, executed shell commands with exit codes/`AUTO` badges, tool calls, elapsed duration, and auto-approved action counts.
+- **Verified**: `npx tsc --noEmit --noUnusedLocals` (`0` errors), `npm test` (`105` test files, `816` tests passing), and `npm run build` clean.
+
 ## [6.3.1] - 2026-11-30
 
 ### 🛠️ Hotfix Release: Multi-Source Toolchain Auto-Detection Overhaul, Splash Screen Boot Scan & Persistent Notification Links

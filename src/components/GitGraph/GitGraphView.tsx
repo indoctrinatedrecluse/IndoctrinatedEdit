@@ -1041,7 +1041,7 @@ export const GitGraphView: React.FC<GitGraphViewProps> = ({ workspacePath, onOpe
                   <input
                     type="text"
                     className="tag-input glass-input"
-                    placeholder="Tag name (e.g. v6.3.1)..."
+                    placeholder="Tag name (e.g. v6.3.2)..."
                     value={newTagName}
                     onChange={(e) => setNewTagName(e.target.value)}
                   />
@@ -1870,7 +1870,7 @@ export const GitGraphView: React.FC<GitGraphViewProps> = ({ workspacePath, onOpe
                 className="dispatch-input text"
                 value={dispatchTagInput}
                 onChange={(e) => setDispatchTagInput(e.target.value)}
-                placeholder="v6.3.1"
+                placeholder="v6.3.2"
               />
             </div>
 

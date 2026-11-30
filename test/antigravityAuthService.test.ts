@@ -6,9 +6,12 @@ import {
   AntigravityAcpClient,
   detectAcpBinary,
   validateAcpCommand,
+  classifyAcpActionCategory,
+  shouldAutoApproveAcpAction,
   isAuthErrorText,
   extractAuthUrl,
 } from '../electron/antigravity-acp-service'
+import { splitMarkdownSegments, renderMarkdownBlock } from '../src/utils/markdownRenderer'
 import { antigravityAcpService, DEFAULT_ACP_PROFILES } from '../src/services/antigravityAcpService'
 import { extensionRegistry } from '../src/extensions/extensionRegistry'
 import { AcpStreamEvent } from '../packages/sdk/types'
@@ -504,5 +507,196 @@ rl.on('line', (line) => {
     )
     expect(rightPaneSrc).toContain("onFallbackToAiChat={() => onSelectTab('ai')}")
     expect(rightPaneSrc).toContain('onOpenAiKeyVault={onOpenAiKeyVault}')
+  })
+
+  it('should classify ACP action categories and enforce interactive / default / turbo policies', () => {
+    expect(classifyAcpActionCategory({ kind: 'read', title: 'Read file' })).toBe('read')
+    expect(classifyAcpActionCategory({ kind: 'edit', title: 'Edit file' })).toBe('write')
+    expect(classifyAcpActionCategory({ kind: 'execute', title: 'Run command' })).toBe('command')
+    expect(classifyAcpActionCategory({ title: 'Run npm test in terminal' })).toBe('command')
+    expect(classifyAcpActionCategory({ title: 'Modify src/index.ts' })).toBe('write')
+
+    // Interactive asks for every non-read action (reads remain auto-allowed in default/turbo, prompt in interactive if requested)
+    expect(shouldAutoApproveAcpAction('interactive', 'read')).toBe(false)
+    expect(shouldAutoApproveAcpAction('interactive', 'write')).toBe(false)
+    expect(shouldAutoApproveAcpAction('interactive', 'command')).toBe(false)
+
+    // Default auto-approves reads + writes, requires approval for commands & ambiguous actions
+    expect(shouldAutoApproveAcpAction('default', 'read')).toBe(true)
+    expect(shouldAutoApproveAcpAction('default', 'write')).toBe(true)
+    expect(shouldAutoApproveAcpAction('default', 'command')).toBe(false)
+    expect(shouldAutoApproveAcpAction('default', 'other')).toBe(false)
+
+    // Turbo / YOLO pre-approves everything
+    expect(shouldAutoApproveAcpAction('turbo', 'read')).toBe(true)
+    expect(shouldAutoApproveAcpAction('turbo', 'write')).toBe(true)
+    expect(shouldAutoApproveAcpAction('turbo', 'command')).toBe(true)
+    expect(shouldAutoApproveAcpAction('turbo', 'other')).toBe(true)
+  })
+
+  it('should auto-approve edits in default mode, prompt commands until switched to turbo, and emit file_read / terminal_executed telemetry', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'indoctrinated-acp-modes-'))
+    const sampleFile = path.join(tmpDir, 'notes.txt')
+    fs.writeFileSync(sampleFile, 'initial note\n', 'utf8')
+
+    const mockPolicyAgentPath = path.join(tmpDir, 'mock-acp-policy.cjs')
+    fs.writeFileSync(
+      mockPolicyAgentPath,
+      `
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let reqCounter = 500;
+const pending = new Map();
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + '\\n');
+}
+rl.on('line', async (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id && msg.result !== undefined && pending.has(msg.id)) {
+    const resolve = pending.get(msg.id);
+    pending.delete(msg.id);
+    resolve(msg.result);
+    return;
+  }
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess_policy_1' } });
+  } else if (msg.method === 'session/prompt') {
+    const askPerm = (kind, title) => new Promise((resolve) => {
+      const id = ++reqCounter;
+      pending.set(id, resolve);
+      send({
+        jsonrpc: '2.0',
+        id,
+        method: 'session/request_permission',
+        params: {
+          sessionId: 'sess_policy_1',
+          toolCall: { toolCallId: 'tc_' + id, title, kind },
+          options: [
+            { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+            { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' }
+          ]
+        }
+      });
+    });
+
+    // 1. Read file via fs/read_text_file
+    const readId = ++reqCounter;
+    await new Promise((r) => {
+      pending.set(readId, r);
+      send({ jsonrpc: '2.0', id: readId, method: 'fs/read_text_file', params: { path: ${JSON.stringify(sampleFile)} } });
+    });
+
+    // 2. Edit permission (should auto-approve in Default mode)
+    const editPerm = await askPerm('edit', 'Edit notes.txt');
+
+    // 3. Execute permission (should pause for approval in Default mode until setApprovalMode('turbo'))
+    const cmdPerm = await askPerm('execute', 'Run node --version');
+
+    // 4. Create terminal via terminal/create
+    const termId = ++reqCounter;
+    const termCreated = await new Promise((r) => {
+      pending.set(termId, r);
+      send({ jsonrpc: '2.0', id: termId, method: 'terminal/create', params: { command: process.execPath, args: ['-v'] } });
+    });
+
+    const waitId = ++reqCounter;
+    await new Promise((r) => {
+      pending.set(waitId, r);
+      send({ jsonrpc: '2.0', id: waitId, method: 'terminal/wait_for_exit', params: { terminalId: termCreated.terminalId } });
+    });
+
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { stopReason: editPerm?.outcome?.optionId + ':' + cmdPerm?.outcome?.optionId }
+    });
+  }
+});
+`,
+      'utf8'
+    )
+
+    const client = new AntigravityAcpClient()
+    const events: AcpStreamEvent[] = []
+    client.onEvent((ev) => events.push(ev))
+
+    try {
+      const status = await client.connect({
+        command: process.execPath,
+        args: [mockPolicyAgentPath],
+        cwd: tmpDir,
+        approvalMode: 'default',
+      })
+      expect(status.approvalMode).toBe('default')
+
+      // Trigger permission_request listener so when execute stalls in default mode, we flip to turbo and auto-flush it!
+      let promptedForCommand = false
+      client.onEvent((ev) => {
+        if (ev.type === 'permission_request' && ev.request.toolCall.kind === 'execute') {
+          promptedForCommand = true
+          client.setApprovalMode('turbo')
+        }
+      })
+
+      const res = await client.sendPrompt('Inspect and verify notes')
+      expect(res.stopReason).toBe('allow_once:allow_once')
+      expect(promptedForCommand).toBe(true)
+      expect(events.some((e) => e.type === 'file_read' && e.path === sampleFile)).toBe(true)
+      expect(events.some((e) => e.type === 'permission_auto_approved' && e.category === 'write')).toBe(true)
+      expect(events.some((e) => e.type === 'permission_auto_approved' && e.category === 'command')).toBe(true)
+      expect(events.some((e) => e.type === 'terminal_executed' && e.exitCode === 0)).toBe(true)
+    } finally {
+      await client.disconnect()
+      await new Promise((r) => setTimeout(r, 80))
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 })
+      } catch {
+        // Ignore transient Windows file lock during process teardown
+      }
+    }
+  })
+
+  it('should parse markdown segments (including unclosed streaming fences), tables, headings, task lists, and protected inline code', () => {
+    const md = [
+      '# Architecture Overview',
+      '',
+      'Inspect `my_snake_case_var` inside `src/utils/markdownRenderer.ts:42` carefully.',
+      '',
+      '- [x] Completed step',
+      '- [ ] Pending step',
+      '',
+      '| Module | Role |',
+      '| --- | --- |',
+      '| `acp` | Client runtime |',
+      '',
+      '```typescript',
+      'const x = 1',
+    ].join('\n')
+
+    const segments = splitMarkdownSegments(md)
+    expect(segments).toHaveLength(2)
+    expect(segments[0].type).toBe('markdown')
+    expect(segments[1]).toEqual({
+      type: 'code',
+      lang: 'typescript',
+      content: 'const x = 1',
+      isStreamingUnclosed: true,
+    })
+
+    const html = renderMarkdownBlock(segments[0].content)
+    expect(html).toContain('<h1 class="md-heading md-h1">Architecture Overview</h1>')
+    // Ensure underscores inside backticks are NOT mangled into <em>
+    expect(html).toContain('my_snake_case_var</code>')
+    expect(html).not.toContain('<em>snake</em>')
+    // Ensure clickable file chip has data-file-path and data-line attributes
+    expect(html).toContain('data-file-path="src/utils/markdownRenderer.ts"')
+    expect(html).toContain('data-line="42"')
+    // Ensure task list & table rendered
+    expect(html).toContain('md-task-list')
+    expect(html).toContain('<table class="md-table">')
+    expect(html).toContain('<td>Client runtime</td>')
   })
 })

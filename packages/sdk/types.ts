@@ -407,6 +407,8 @@ export interface AntigravitySidecarStatus {
  * ========================================================================= */
 
 export type AcpAgentPresetId = 'antigravity' | 'gemini-cli' | 'custom'
+export type AcpApprovalMode = 'interactive' | 'default' | 'turbo'
+export type AcpActionCategory = 'read' | 'write' | 'command' | 'other'
 
 export interface AcpAgentProfile {
   id: AcpAgentPresetId
@@ -530,6 +532,7 @@ export interface AcpStatusInfo {
   commands?: AcpSlashCommand[]
   pid?: number
   lastError?: string
+  approvalMode?: AcpApprovalMode
 }
 
 export type AcpStreamEvent =
@@ -542,7 +545,16 @@ export type AcpStreamEvent =
   | { type: 'commands_updated'; sessionId: string; commands: AcpSlashCommand[] }
   | { type: 'mode_changed'; sessionId: string; modeId: string }
   | { type: 'permission_request'; request: AcpPermissionRequest }
+  | {
+      type: 'permission_auto_approved'
+      request: AcpPermissionRequest
+      category: AcpActionCategory
+      optionId: string
+      mode: AcpApprovalMode
+    }
+  | { type: 'file_read'; path: string; line?: number; limit?: number }
   | { type: 'file_written'; path: string; beforeContent: string; afterContent: string; isNewFile: boolean }
+  | { type: 'terminal_executed'; terminalId: string; command: string; exitCode: number | null; output?: string }
   | { type: 'prompt_done'; sessionId: string; stopReason?: string }
   | { type: 'install_log'; line: string }
   | { type: 'error'; message: string }

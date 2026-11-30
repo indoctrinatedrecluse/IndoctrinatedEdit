@@ -13,6 +13,7 @@ import {
   AcpMcpServerSpec,
   AcpStatusInfo,
   AcpStreamEvent,
+  AcpApprovalMode,
 } from '../packages/sdk/types'
 
 export interface FileOpenResult {
@@ -298,7 +299,7 @@ export interface ElectronAntigravityAPI {
   installCli: (command?: string) => Promise<AcpInstallResult>
   selectExecutable: () => Promise<string | null>
   launchCliLogin: (command?: string) => Promise<boolean>
-  connect: (options?: { command?: string; args?: string[]; cwd?: string; mcpServers?: AcpMcpServerSpec[] }) => Promise<AcpStatusInfo>
+  connect: (options?: { command?: string; args?: string[]; cwd?: string; mcpServers?: AcpMcpServerSpec[]; approvalMode?: AcpApprovalMode }) => Promise<AcpStatusInfo>
   disconnect: () => Promise<boolean>
   authenticate: (methodId: string) => Promise<AcpStatusInfo>
   newSession: (cwd?: string, mcpServers?: AcpMcpServerSpec[]) => Promise<string>
@@ -306,6 +307,7 @@ export interface ElectronAntigravityAPI {
   cancelPrompt: () => Promise<boolean>
   setMode: (modeId: string) => Promise<boolean>
   setModel: (modelId: string) => Promise<boolean>
+  setApprovalMode: (mode: AcpApprovalMode) => Promise<AcpApprovalMode>
   respondPermission: (requestId: string | number, optionId: string | null) => Promise<boolean>
   getStatus: () => Promise<AcpStatusInfo>
   getLogs: () => Promise<string[]>
@@ -777,6 +779,7 @@ const api: ElectronAPI = {
     cancelPrompt: () => ipcRenderer.invoke('antigravity:cancelPrompt'),
     setMode: (modeId) => ipcRenderer.invoke('antigravity:setMode', modeId),
     setModel: (modelId) => ipcRenderer.invoke('antigravity:setModel', modelId),
+    setApprovalMode: (mode) => ipcRenderer.invoke('antigravity:setApprovalMode', mode),
     respondPermission: (requestId, optionId) =>
       ipcRenderer.invoke('antigravity:respondPermission', requestId, optionId),
     getStatus: () => ipcRenderer.invoke('antigravity:getStatus'),
