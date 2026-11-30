@@ -188,6 +188,12 @@
       background: linear-gradient(90deg, #00F0FF, #0A84FF, #BF5AF2);
       box-shadow: 0 0 10px rgba(0, 240, 255, 0.8);
       animation: progressAnim 1.6s ease-in-out infinite;
+      transition: width 0.2s ease-out;
+    }
+
+    .progress-fill.determinate {
+      animation: none;
+      transform: none;
     }
 
     @keyframes progressAnim {
@@ -206,10 +212,23 @@
 
     .status-text {
       font-size: 10.5px;
-      color: rgba(235, 235, 245, 0.65);
+      color: rgba(235, 235, 245, 0.72);
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace;
       letter-spacing: 0.2px;
-      transition: opacity 0.2s;
+      text-align: center;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 100%;
+      transition: opacity 0.15s;
+    }
+
+    .status-detail {
+      font-size: 9.5px;
+      color: rgba(100, 210, 255, 0.68);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace;
+      letter-spacing: 0.3px;
+      min-height: 13px;
     }
 
     /* Author Attribution Footer */
@@ -255,9 +274,10 @@
     <!-- Animated Loading Bar -->
     <div class="progress-section">
       <div class="progress-track">
-        <div class="progress-fill"></div>
+        <div class="progress-fill" id="progressFill"></div>
       </div>
       <span class="status-text" id="statusText">Initializing Liquid Glass Engine...</span>
+      <span class="status-detail" id="statusDetail">Preparing toolchain auto-detection</span>
     </div>
 
     <!-- Small author attribution footer -->
@@ -269,33 +289,52 @@
   </div>
 
   <script>
-    const stages = [
+    const statusEl = document.getElementById('statusText');
+    const detailEl = document.getElementById('statusDetail');
+    const fillEl = document.getElementById('progressFill');
+    let receivedRealStage = false;
+
+    const fallbackStages = [
       "Initializing Liquid Glass Engine...",
       "Mounting Monaco Editor Core...",
-      "Starting Git & AI Microservices...",
-      "Restoring Workspace State...",
-      "Ready!"
+      "Scanning Compilers & Runtime SDKs...",
+      "Restoring Workspace State..."
     ];
     let stageIdx = 0;
-    const statusEl = document.getElementById('statusText');
 
-    const interval = setInterval(() => {
-      stageIdx = (stageIdx + 1) % stages.length;
-      if (statusEl) {
-        statusEl.style.opacity = '0';
-        setTimeout(() => {
-          statusEl.textContent = stages[stageIdx];
-          statusEl.style.opacity = '1';
-        }, 150);
+    const fallbackInterval = setInterval(() => {
+      if (receivedRealStage) {
+        clearInterval(fallbackInterval);
+        return;
       }
-    }, 450);
+      stageIdx = (stageIdx + 1) % fallbackStages.length;
+      if (statusEl) {
+        statusEl.textContent = fallbackStages[stageIdx];
+      }
+    }, 600);
 
-    // Listen for fade-out message from main process
+    // Listen for live boot-stage & fade-out messages from main process
     window.addEventListener('message', (event) => {
-      if (event.data === 'fade-out') {
+      const data = event.data;
+      if (data === 'fade-out') {
         const card = document.getElementById('splashCard');
         if (card) {
           card.classList.add('fade-out');
+        }
+        return;
+      }
+
+      if (data && typeof data === 'object' && data.type === 'boot-stage') {
+        receivedRealStage = true;
+        if (statusEl && typeof data.text === 'string') {
+          statusEl.textContent = data.text;
+        }
+        if (detailEl && typeof data.detail === 'string') {
+          detailEl.textContent = data.detail;
+        }
+        if (fillEl && typeof data.progress === 'number') {
+          fillEl.classList.add('determinate');
+          fillEl.style.width = `${Math.max(5, Math.min(100, data.progress))}%`;
         }
       }
     });

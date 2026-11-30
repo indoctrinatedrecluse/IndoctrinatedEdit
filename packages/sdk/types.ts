@@ -89,6 +89,8 @@ export interface IToolchainCheck {
  * Compiler & SDK Auto-Detection Contracts
  * ========================================================================= */
 
+export type ToolchainResolutionSource = 'path' | 'registry-path' | 'well-known' | 'custom' | 'which'
+
 export interface ToolchainDefinition {
   /** Unique identifier, e.g. 'toolchain.rust', 'toolchain.python' */
   id: string
@@ -106,6 +108,20 @@ export interface ToolchainDefinition {
   downloadUrl?: string
   /** Description or category */
   description?: string
+  /** Standard install directories checked if binary is missing from inherited PATH */
+  wellKnownPaths?: {
+    win32?: string[]
+    darwin?: string[]
+    linux?: string[]
+  }
+}
+
+export interface ToolchainInstallation {
+  binaryName: string
+  path: string
+  version?: string
+  flavor?: string
+  resolvedVia: ToolchainResolutionSource
 }
 
 export interface DetectedToolchain {
@@ -116,8 +132,34 @@ export interface DetectedToolchain {
   binaryName?: string
   path?: string
   version?: string
+  flavor?: string
+  resolvedVia?: ToolchainResolutionSource
+  downloadUrl?: string
+  installations?: ToolchainInstallation[]
+  source?: 'startup' | 'live' | 'fallback'
   lastChecked: number
   error?: string
+}
+
+export interface ToolchainPathDiagnostics {
+  platform: string
+  processPathDirs: string[]
+  registryPathDirs: string[]
+  mergedPathDirs: string[]
+  staleEntries: string[]
+  refreshedAt: number
+}
+
+export interface ToolchainStartupScanResult {
+  results: DetectedToolchain[]
+  diagnostics: ToolchainPathDiagnostics
+  scanTimeMs: number
+  completedAt: number
+}
+
+export interface ToolchainDetectOptions {
+  forceRefresh?: boolean
+  customPaths?: Record<string, string>
 }
 
 export interface IToolchainRegistry {
@@ -125,7 +167,7 @@ export interface IToolchainRegistry {
   unregisterToolchain(id: string): void
   getDefinitions(): ToolchainDefinition[]
   getDetectedToolchains(): DetectedToolchain[]
-  detectAll(): Promise<DetectedToolchain[]>
+  detectAll(force?: boolean): Promise<DetectedToolchain[]>
   detectOne(id: string): Promise<DetectedToolchain | null>
 }
 

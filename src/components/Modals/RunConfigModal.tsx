@@ -392,9 +392,15 @@ export const RunConfigModal: React.FC<RunConfigModalProps> = ({
                             <div className="label-with-addon">
                               <label className="form-label">Interpreter / Compiler Binary Path</label>
                               {detectedToolchains.length > 0 && (
-                                <span className="auto-detect-tag">
-                                  <Cpu size={11} /> {detectedToolchains.filter((t) => t.found).length} toolchains detected
-                                </span>
+                                <button
+                                  type="button"
+                                  className="auto-detect-tag"
+                                  style={{ cursor: 'pointer', border: 'none' }}
+                                  onClick={() => window.dispatchEvent(new CustomEvent('indoctrinated:open-toolchain-manager'))}
+                                  title="Open Compiler & SDK Toolchain Studio"
+                                >
+                                  <Cpu size={11} /> {detectedToolchains.filter((t) => t.found).length} toolchains detected · Manage
+                                </button>
                               )}
                             </div>
                             <div className="input-with-button">

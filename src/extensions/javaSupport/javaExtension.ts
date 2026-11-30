@@ -2,7 +2,6 @@ import * as monaco from 'monaco-editor'
 import { ExtensionManifest } from '../extensionTypes'
 import { javaSnippets } from './javaSnippets'
 import { toolchainService } from '../../services/toolchainService'
-import { notificationService } from '../../services/notificationService'
 
 export const javaExtensionManifest: ExtensionManifest = {
   id: 'indoctrinated.ext.java-pack',
@@ -76,23 +75,10 @@ export function registerJavaExtension(monacoInstance: typeof monaco): monaco.IDi
 }
 
 export function triggerJavaToolchainCheck() {
-  let unsubscribe: (() => void) | undefined
-  unsubscribe = toolchainService.onDidDetect((results) => {
-    const javaToolchain = results.find((tc) => tc.language === 'java')
-    if (javaToolchain) {
-      if (!javaToolchain.found) {
-        notificationService.notifyMissingToolchain(
-          'Java & JVM Universal Suite',
-          'javac / java (JDK)',
-          'https://www.oracle.com/java/technologies/downloads/'
-        )
-      }
-      unsubscribe?.()
-    }
-  })
-
-  // Trigger single non-blocking check
-  toolchainService.detectOne('toolchain.java').catch(() => {
-    // If detection fails or running in web, listener will catch
+  toolchainService.watchMissingToolchain({
+    toolchainId: 'toolchain.java',
+    extensionName: 'Java & JVM Universal Suite',
+    compilerLabel: 'javac / java (JDK)',
+    downloadUrl: 'https://www.oracle.com/java/technologies/downloads/',
   })
 }

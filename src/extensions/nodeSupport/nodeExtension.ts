@@ -96,20 +96,10 @@ export function registerNodeExtension(monacoInstance: typeof monaco): monaco.IDi
 }
 
 export function triggerNodeToolchainCheck() {
-  let unsubscribe: (() => void) | undefined
-  unsubscribe = toolchainService.onDidDetect((results) => {
-    const nodeToolchain = results.find((tc) => tc.language === 'javascript')
-    if (nodeToolchain) {
-      if (!nodeToolchain.found) {
-        notificationService.notifyMissingToolchain(
-          'Node.js Core & Runtime Extension',
-          'node (Node.js)',
-          'https://nodejs.org'
-        )
-      }
-      unsubscribe?.()
-    }
+  toolchainService.watchMissingToolchain({
+    toolchainId: 'toolchain.node',
+    extensionName: 'Node.js Core & Runtime Extension',
+    compilerLabel: 'node (Node.js)',
+    downloadUrl: 'https://nodejs.org',
   })
-
-  toolchainService.detectOne('toolchain.node').catch(() => {})
 }

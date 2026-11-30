@@ -98,20 +98,10 @@ export function registerDatabaseSchemaExtension(monacoInstance: typeof monaco): 
 }
 
 export function triggerDatabaseToolchainCheck() {
-  let unsubscribe: (() => void) | undefined
-  unsubscribe = toolchainService.onDidDetect((results) => {
-    const sqlToolchain = results.find((tc) => tc.language === 'sql')
-    if (sqlToolchain) {
-      if (!sqlToolchain.found) {
-        notificationService.notifyMissingToolchain(
-          'Database & Schema Suite',
-          'psql / mysql / sqlite3',
-          'https://www.postgresql.org/download/'
-        )
-      }
-      unsubscribe?.()
-    }
+  toolchainService.watchMissingToolchain({
+    toolchainId: 'toolchain.sql',
+    extensionName: 'Database & Schema Suite',
+    compilerLabel: 'psql / mysql / sqlite3',
+    downloadUrl: 'https://www.postgresql.org/download/',
   })
-
-  toolchainService.detectOne('toolchain.sql').catch(() => {})
 }

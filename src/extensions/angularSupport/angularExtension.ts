@@ -2,7 +2,6 @@ import * as monaco from 'monaco-editor'
 import { ExtensionManifest } from '../extensionTypes'
 import { angularSnippets } from './angularSnippets'
 import { toolchainService } from '../../services/toolchainService'
-import { notificationService } from '../../services/notificationService'
 
 export const angularExtensionManifest: ExtensionManifest = {
   id: 'indoctrinated.ext.angular-pack',
@@ -73,20 +72,10 @@ export function registerAngularExtension(monacoInstance: typeof monaco): monaco.
 }
 
 export function triggerAngularToolchainCheck() {
-  let unsubscribe: (() => void) | undefined
-  unsubscribe = toolchainService.onDidDetect((results) => {
-    const nodeToolchain = results.find((tc) => tc.language === 'javascript')
-    if (nodeToolchain) {
-      if (!nodeToolchain.found) {
-        notificationService.notifyMissingToolchain(
-          'Angular & TypeScript Enterprise Suite',
-          'Node.js & npm / ng CLI',
-          'https://nodejs.org'
-        )
-      }
-      unsubscribe?.()
-    }
+  toolchainService.watchMissingToolchain({
+    toolchainId: 'toolchain.node',
+    extensionName: 'Angular & TypeScript Enterprise Suite',
+    compilerLabel: 'Node.js & npm / ng CLI',
+    downloadUrl: 'https://nodejs.org',
   })
-
-  toolchainService.detectOne('toolchain.node').catch(() => {})
 }

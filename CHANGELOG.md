@@ -5,6 +5,25 @@ All notable changes to **IndoctrinatedEdit** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [6.3.1] - 2026-11-30
+
+### 🛠️ Hotfix Release: Multi-Source Toolchain Auto-Detection Overhaul, Splash Screen Boot Scan & Persistent Notification Links
+
+IndoctrinatedEdit **6.3.1** resolves false-negative compiler detection (such as `g++` in MinGW/TDM-GCC on `PATH`), eliminates missing download buttons on compiler notifications, and upgrades toolchain auto-detection across every supported language:
+
+#### ⚙️ Robust Toolchain & Compiler Auto-Detection Engine
+- **In-Process `PATH` + Live OS Registry Sync (`electron/toolchain-service.ts`)**: Replaced concurrent `where.exe` spawn storms (and `1000ms` timeouts) with fast in-process scanning over `process.env.PATH`, live Windows Registry `HKLM`/`HKCU` `Path` entries (`getSystemPathDiagnostics`), and supplemental POSIX directories. Prepends resolved binary directories during version checks so MinGW/LLVM/MSYS2 runtime DLLs resolve cleanly, and filters Windows Store App Execution Alias stubs (`\Microsoft\WindowsApps\`).
+- **Multi-Source & Wildcard Discovery (`packages/sdk/toolchains.ts`, `expandWildcardDirPattern`)**: Discovers multiple installations and distributions per toolchain (`installations[]`), prioritizing active `PATH` entries first while falling back dynamically across TDM-GCC, MinGW, MinGW-w64, WinLibs, MSYS2, w64devkit, Cygwin, LLVM Clang, MSVC, Eclipse Temurin, Amazon Corretto, Azul Zulu, Anaconda/Miniconda/pyenv, nvm/Volta, XAMPP/Laragon/Herd, FVM, GHCup, Elan, Juliaup, Coursier, Foundryup, Scoop, Chocolatey, Homebrew, and Snap across all 29 core and 5 extension toolchains.
+- **Multi-Language Provenance Identification (`detectCompilerFlavor`)**: Identifies exact distributions and package-manager origins across C/C++, JVM, Python, Node.js, PHP, Ruby, Flutter/Dart, Shell/PowerShell, Docker/Podman, and Terraform/OpenTofu.
+
+#### 🚀 Boot-Time Splash Screen Scan & Notification Reliability
+- **Real Splash Screen Toolchain Scan (`electron/main.ts`, `public/splash.html`)**: Executes a fresh `DEFAULT_TOOLCHAINS` scan while the Liquid Glass splash screen boots (`startStartupToolchainScan`), streaming live progress (`boot-stage`) to the splash card and exposing `toolchain:getStartupResults` cleanly.
+- **Race-Free Reconciliation & Persistent Download Actions (`src/services/toolchainService.ts`, `src/services/notificationService.ts`)**: Removed the 15-minute `found: false` startup cache blocker and refactored all 18 extension `trigger*ToolchainCheck()` watchers onto `watchMissingToolchain()` so alerts only fire after live verification and automatically clear stale `missing-toolchain-*` notifications once found. Persisted notification `url`/`actionType` metadata across `localStorage` restarts and guaranteed fallback download URLs so download buttons never disappear.
+
+#### 🎛️ Compiler & SDK Toolchain Studio Modal
+- **Interactive Toolchain Studio (`ToolchainManagerModal.tsx`, `RunConfigModal.tsx`, `App.tsx`)**: Added a full Toolchain Studio (`Toolchain: Open Compiler & SDK Studio...` & `Toolchain: Re-scan Compilers & Refresh System PATH` in the Command Palette) with discovered variant switching (`Switch` chips), native binary browser overrides (`toolchain:browseBinary`), per-toolchain re-check, download links, alert muting, and a live System `PATH` / Registry diagnostics inspector.
+- **Verified**: `npx tsc --noEmit --noUnusedLocals` (`0` errors), `npm test` (`105` test files, `813` tests passing), and `npm run build` clean.
+
 ## [6.3.0] - 2026-11-30
 
 ### 🚀 Minor Release: Pro Extension Power Suite, Guided Antigravity ACP Onboarding, Deep Cleanup & Standardized Test Nomenclature

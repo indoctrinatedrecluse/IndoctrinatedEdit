@@ -2,7 +2,6 @@ import * as monaco from 'monaco-editor'
 import { ExtensionManifest } from '../extensionTypes'
 import { rubySnippets } from './rubySnippets'
 import { toolchainService } from '../../services/toolchainService'
-import { notificationService } from '../../services/notificationService'
 
 export const rubyExtensionManifest: ExtensionManifest = {
   id: 'indoctrinated.ext.ruby-pack',
@@ -58,20 +57,10 @@ export function registerRubyExtension(monacoInstance: typeof monaco) {
 }
 
 export function triggerRubyToolchainCheck() {
-  let unsubscribe: (() => void) | undefined
-  unsubscribe = toolchainService.onDidDetect((results) => {
-    const rubyToolchain = results.find((tc) => tc.language === 'ruby')
-    if (rubyToolchain) {
-      if (!rubyToolchain.found) {
-        notificationService.notifyMissingToolchain(
-          'Ruby & Ruby on Rails Suite',
-          'ruby / bundle / rails',
-          'https://www.ruby-lang.org/en/documentation/installation/'
-        )
-      }
-      unsubscribe?.()
-    }
+  toolchainService.watchMissingToolchain({
+    toolchainId: 'toolchain.ruby',
+    extensionName: 'Ruby & Ruby on Rails Suite',
+    compilerLabel: 'ruby / bundle / rails',
+    downloadUrl: 'https://www.ruby-lang.org/en/documentation/installation/',
   })
-
-  toolchainService.detectOne('toolchain.ruby').catch(() => {})
 }

@@ -2,9 +2,17 @@ export type NotificationType = 'info' | 'warning' | 'error' | 'success'
 export type NotificationCategory = 'system' | 'git' | 'ai' | 'compiler' | 'extension'
 export type NotificationPriority = 'low' | 'normal' | 'high' | 'critical'
 
+export type NotificationActionType =
+  | 'open-url'
+  | 'open-toolchain-manager'
+  | 'rescan-toolchains'
+
 export interface NotificationAction {
   label: string
-  onClick: () => void
+  onClick?: () => void
+  url?: string
+  actionType?: NotificationActionType
+  toolchainId?: string
   primary?: boolean
 }
 
@@ -17,6 +25,7 @@ export interface NotificationItem {
   source?: string
   category?: NotificationCategory
   priority?: NotificationPriority
+  toolchainId?: string
   read: boolean
   showToast?: boolean
   details?: string
@@ -27,6 +36,55 @@ export interface NotificationItem {
 const STORAGE_KEY_NOTIFS = 'indoctrinated.notifications.v2'
 const STORAGE_KEY_SOUND = 'indoctrinated.notifications.sound_enabled'
 const STORAGE_KEY_DND = 'indoctrinated.notifications.dnd_enabled'
+
+function openExternalNotificationUrl(url: string): void {
+  if (!url) return
+  try {
+    if (typeof window !== 'undefined' && window.electronAPI?.antigravity?.openExternalUrl) {
+      void window.electronAPI.antigravity.openExternalUrl(url)
+      return
+    }
+    if (typeof window !== 'undefined' && typeof window.open === 'function') {
+      window.open(url, '_blank', 'noopener,noreferrer')
+    }
+  } catch {
+    // Fallback ignored in headless environments
+  }
+}
+
+function hydrateNotificationAction(action: NotificationAction): NotificationAction {
+  if (typeof action.onClick === 'function') {
+    return action
+  }
+  if (action.actionType === 'open-toolchain-manager') {
+    return {
+      ...action,
+      onClick: () => {
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('indoctrinated:open-toolchain-manager'))
+        }
+      },
+    }
+  }
+  if (action.actionType === 'rescan-toolchains') {
+    return {
+      ...action,
+      onClick: () => {
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('indoctrinated:rescan-toolchains'))
+        }
+      },
+    }
+  }
+  if (action.url) {
+    const targetUrl = action.url
+    return {
+      ...action,
+      onClick: () => openExternalNotificationUrl(targetUrl),
+    }
+  }
+  return action
+}
 
 export class NotificationService {
   private static instance: NotificationService | null = null
@@ -73,9 +131,9 @@ export class NotificationService {
   private loadSettings(): void {
     if (typeof window === 'undefined' || !window.localStorage) return
     try {
-      const soundVal = localStorage.getItem(STORAGE_KEY_SOUND)
+      const soundVal = window.localStorage.getItem(STORAGE_KEY_SOUND)
       if (soundVal !== null) this.soundEnabled = soundVal === 'true'
-      const dndVal = localStorage.getItem(STORAGE_KEY_DND)
+      const dndVal = window.localStorage.getItem(STORAGE_KEY_DND)
       if (dndVal !== null) this.dndEnabled = dndVal === 'true'
     } catch {
       // Ignore storage errors
@@ -85,14 +143,28 @@ export class NotificationService {
   private loadPersistedNotifications(): void {
     if (typeof window === 'undefined' || !window.localStorage) return
     try {
-      const raw = localStorage.getItem(STORAGE_KEY_NOTIFS)
+      const raw = window.localStorage.getItem(STORAGE_KEY_NOTIFS)
       if (raw) {
         const parsed = JSON.parse(raw)
         if (Array.isArray(parsed)) {
-          this.notifications = parsed.slice(0, 60).map((n) => ({
-            ...n,
-            actions: undefined, // Actions with functions cannot survive JSON serialization
-          }))
+          this.notifications = parsed
+            .slice(0, 60)
+            // Drop legacy persisted toolchain alerts that had no serialized actions; live startup scan will re-emit active ones cleanly
+            .filter(
+              (n) =>
+                !(
+                  typeof n?.id === 'string' &&
+                  n.id.startsWith('missing-toolchain-') &&
+                  n.id !== 'missing-toolchain-gh' &&
+                  (!Array.isArray(n.actions) || n.actions.length === 0)
+                )
+            )
+            .map((n) => ({
+              ...n,
+              actions: Array.isArray(n.actions)
+                ? n.actions.map((a: NotificationAction) => hydrateNotificationAction(a))
+                : undefined,
+            }))
         }
       }
     } catch {
@@ -103,8 +175,16 @@ export class NotificationService {
   private persistNotifications(): void {
     if (typeof window === 'undefined' || !window.localStorage) return
     try {
-      const toSave = this.notifications.slice(0, 60).map(({ actions, ...rest }) => rest)
-      localStorage.setItem(STORAGE_KEY_NOTIFS, JSON.stringify(toSave))
+      const toSave = this.notifications.slice(0, 60).map(({ actions, ...rest }) => {
+        const serializableActions = actions
+          ?.filter((a) => Boolean(a.url || a.actionType))
+          .map(({ onClick: _fn, ...actionMeta }) => actionMeta)
+        return {
+          ...rest,
+          actions: serializableActions && serializableActions.length > 0 ? serializableActions : undefined,
+        }
+      })
+      window.localStorage.setItem(STORAGE_KEY_NOTIFS, JSON.stringify(toSave))
     } catch {
       // Ignore quota errors
     }
@@ -118,7 +198,7 @@ export class NotificationService {
     this.soundEnabled = enabled
     if (typeof window !== 'undefined' && window.localStorage) {
       try {
-        localStorage.setItem(STORAGE_KEY_SOUND, String(enabled))
+        window.localStorage.setItem(STORAGE_KEY_SOUND, String(enabled))
       } catch {}
     }
   }
@@ -131,7 +211,7 @@ export class NotificationService {
     this.dndEnabled = enabled
     if (typeof window !== 'undefined' && window.localStorage) {
       try {
-        localStorage.setItem(STORAGE_KEY_DND, String(enabled))
+        window.localStorage.setItem(STORAGE_KEY_DND, String(enabled))
       } catch {}
     }
   }
@@ -223,12 +303,15 @@ export class NotificationService {
 
     const showToast = item.showToast !== undefined ? item.showToast : item.type !== 'info' || priority === 'high' || priority === 'critical'
 
+    const hydratedActions = item.actions?.map((a) => hydrateNotificationAction(a))
+
     const newNotif: NotificationItem = {
       ...item,
       id,
       category,
       priority,
       showToast,
+      actions: hydratedActions,
       timestamp: Date.now(),
       read: false,
     }
@@ -263,9 +346,30 @@ export class NotificationService {
   }
 
   public removeNotification(id: string): void {
+    const before = this.notifications.length
     this.notifications = this.notifications.filter((n) => n.id !== id)
-    this.persistNotifications()
-    this.notifyListeners()
+    if (this.notifications.length !== before) {
+      this.persistNotifications()
+      this.notifyListeners()
+    }
+  }
+
+  /**
+   * Removes any missing-toolchain alert matching a resolved toolchain ID or compiler alias.
+   */
+  public clearMissingToolchainNotification(toolchainId: string, aliases: string[] = []): void {
+    const targetIds = new Set<string>([
+      `missing-toolchain-${toolchainId}`,
+      ...aliases.filter(Boolean).map((a) => `missing-toolchain-${a}`),
+    ])
+    const before = this.notifications.length
+    this.notifications = this.notifications.filter(
+      (n) => !targetIds.has(n.id) && n.toolchainId !== toolchainId
+    )
+    if (this.notifications.length !== before) {
+      this.persistNotifications()
+      this.notifyListeners()
+    }
   }
 
   public markAsRead(id: string): void {
@@ -320,9 +424,6 @@ export class NotificationService {
     })
   }
 
-  /**
-   * Helper to format and display human-readable warning notifications.
-   */
   public notifyWarning(
     title: string,
     message: string,
@@ -338,9 +439,6 @@ export class NotificationService {
     })
   }
 
-  /**
-   * Helper to format and display informational notifications.
-   */
   public notifyInfo(
     title: string,
     message: string,
@@ -356,9 +454,6 @@ export class NotificationService {
     })
   }
 
-  /**
-   * Helper to format and display success notifications.
-   */
   public notifySuccess(
     title: string,
     message: string,
@@ -374,9 +469,6 @@ export class NotificationService {
     })
   }
 
-  /**
-   * Helper to format and display human-readable major errors.
-   */
   public notifyError(
     title: string,
     error: unknown,
@@ -406,23 +498,41 @@ export class NotificationService {
   public notifyMissingToolchain(
     extensionName: string,
     compilerName: string,
-    downloadUrl: string
+    downloadUrl: string,
+    options?: { toolchainId?: string; showToast?: boolean }
   ): string {
+    const resolvedUrl =
+      downloadUrl && downloadUrl.trim().length > 0
+        ? downloadUrl.trim()
+        : `https://www.google.com/search?q=${encodeURIComponent(`${compilerName} compiler download`)}`
+
+    const notifId = `missing-toolchain-${compilerName}`
+
+    // Also prune any mismatched id for the same toolchainId to prevent duplicates
+    if (options?.toolchainId) {
+      this.notifications = this.notifications.filter(
+        (n) => !(n.toolchainId === options.toolchainId && n.id !== notifId)
+      )
+    }
+
     return this.addNotification({
-      id: `missing-toolchain-${compilerName}`,
+      id: notifId,
       title: `${extensionName}: Compiler Missing`,
-      message: `The ${extensionName} is active, but '${compilerName}' was not found in your system PATH. Install ${compilerName} to enable compilation, linting, and language features.`,
+      message: `The ${extensionName} is active, but '${compilerName}' was not found in your system PATH. Install ${compilerName} or browse to its binary in Toolchain Manager.`,
       type: 'warning',
       source: 'Toolchain Auto-Detect',
       category: 'compiler',
       priority: 'normal',
+      toolchainId: options?.toolchainId,
+      showToast: options?.showToast,
       actions: [
         {
           label: `Download ${compilerName}`,
           primary: true,
-          onClick: () => {
-            window.open(downloadUrl, '_blank')
-          },
+          url: resolvedUrl,
+          toolchainId: options?.toolchainId,
+          actionType: 'open-url',
+          onClick: () => openExternalNotificationUrl(resolvedUrl),
         },
       ],
     })
@@ -446,16 +556,16 @@ export class NotificationService {
         {
           label: 'Install GitHub CLI (gh)',
           primary: true,
-          onClick: () => {
-            window.open('https://cli.github.com', '_blank')
-          },
+          url: 'https://cli.github.com',
+          actionType: 'open-url',
+          onClick: () => openExternalNotificationUrl('https://cli.github.com'),
         },
         {
           label: 'GitHub Documentation',
           primary: false,
-          onClick: () => {
-            window.open('https://docs.github.com/en/github-cli', '_blank')
-          },
+          url: 'https://docs.github.com/en/github-cli',
+          actionType: 'open-url',
+          onClick: () => openExternalNotificationUrl('https://docs.github.com/en/github-cli'),
         },
       ],
     })

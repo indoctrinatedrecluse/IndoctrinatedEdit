@@ -2,7 +2,6 @@ import * as monaco from 'monaco-editor'
 import { ExtensionManifest } from '../extensionTypes'
 import { reactSnippets } from './reactSnippets'
 import { toolchainService } from '../../services/toolchainService'
-import { notificationService } from '../../services/notificationService'
 
 export const reactExtensionManifest: ExtensionManifest = {
   id: 'indoctrinated.ext.react-pack',
@@ -69,20 +68,10 @@ export function registerReactExtension(monacoInstance: typeof monaco) {
 }
 
 export function triggerReactToolchainCheck() {
-  let unsubscribe: (() => void) | undefined
-  unsubscribe = toolchainService.onDidDetect((results) => {
-    const nodeToolchain = results.find((tc) => tc.language === 'javascript')
-    if (nodeToolchain) {
-      if (!nodeToolchain.found) {
-        notificationService.notifyMissingToolchain(
-          'React 19 & Next.js Modern Ecosystem',
-          'Node.js & npm / bun',
-          'https://nodejs.org'
-        )
-      }
-      unsubscribe?.()
-    }
+  toolchainService.watchMissingToolchain({
+    toolchainId: 'toolchain.node',
+    extensionName: 'React 19 & Next.js Modern Ecosystem',
+    compilerLabel: 'Node.js & npm / bun',
+    downloadUrl: 'https://nodejs.org',
   })
-
-  toolchainService.detectOne('toolchain.node').catch(() => {})
 }

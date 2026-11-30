@@ -2,7 +2,6 @@ import * as monaco from 'monaco-editor'
 import { ExtensionManifest } from '../extensionTypes'
 import { pythonSnippets } from './pythonSnippets'
 import { toolchainService } from '../../services/toolchainService'
-import { notificationService } from '../../services/notificationService'
 
 export const pythonExtensionManifest: ExtensionManifest = {
   id: 'indoctrinated.ext.python-pack',
@@ -60,23 +59,10 @@ export function registerPythonExtension(monacoInstance: typeof monaco) {
 }
 
 export function triggerPythonToolchainCheck() {
-  let unsubscribe: (() => void) | undefined
-  unsubscribe = toolchainService.onDidDetect((results) => {
-    const pythonToolchain = results.find((tc) => tc.language === 'python')
-    if (pythonToolchain) {
-      if (!pythonToolchain.found) {
-        notificationService.notifyMissingToolchain(
-          'Python & AI Ecosystem',
-          'python / python3',
-          'https://www.python.org/downloads/'
-        )
-      }
-      unsubscribe?.()
-    }
-  })
-
-  // Trigger single non-blocking check
-  toolchainService.detectOne('toolchain.python').catch(() => {
-    // If detection fails or running in web, listener will catch
+  toolchainService.watchMissingToolchain({
+    toolchainId: 'toolchain.python',
+    extensionName: 'Python & AI Ecosystem',
+    compilerLabel: 'python / python3',
+    downloadUrl: 'https://www.python.org/downloads/',
   })
 }

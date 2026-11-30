@@ -379,7 +379,7 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
                               key={idx}
                               className={`notif-btn ${act.primary ? 'primary' : 'secondary'}`}
                               onClick={() => {
-                                act.onClick()
+                                act.onClick?.()
                               }}
                             >
                               <span>{act.label}</span>

@@ -119,20 +119,10 @@ export function registerBeamFunctionalExtension(monacoInstance: typeof monaco) {
 }
 
 export function triggerBeamToolchainCheck() {
-  let unsubscribe: (() => void) | undefined
-  unsubscribe = toolchainService.onDidDetect((results) => {
-    const elixirToolchain = results.find((tc) => tc.language === 'elixir')
-    if (elixirToolchain) {
-      if (!elixirToolchain.found) {
-        notificationService.notifyMissingToolchain(
-          'BEAM & Functional Suite',
-          'elixir / erlang / ghc',
-          'https://elixir-lang.org/install.html'
-        )
-      }
-      unsubscribe?.()
-    }
+  toolchainService.watchMissingToolchain({
+    toolchainId: 'toolchain.elixir',
+    extensionName: 'BEAM & Functional Suite',
+    compilerLabel: 'elixir / erlang / ghc',
+    downloadUrl: 'https://elixir-lang.org/install.html',
   })
-
-  toolchainService.detectOne('toolchain.elixir').catch(() => {})
 }

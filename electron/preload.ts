@@ -5,6 +5,9 @@ import {
   AiStreamChunk,
   ToolchainDefinition,
   DetectedToolchain,
+  ToolchainPathDiagnostics,
+  ToolchainStartupScanResult,
+  ToolchainDetectOptions,
   AcpBinaryDetection,
   AcpInstallResult,
   AcpMcpServerSpec,
@@ -311,8 +314,11 @@ export interface ElectronAntigravityAPI {
 }
 
 export interface ElectronToolchainAPI {
-  detectOne: (definition: ToolchainDefinition) => Promise<DetectedToolchain>
-  detectAll: (definitions?: ToolchainDefinition[]) => Promise<DetectedToolchain[]>
+  detectOne: (definition: ToolchainDefinition, customPath?: string) => Promise<DetectedToolchain>
+  detectAll: (definitions?: ToolchainDefinition[], options?: ToolchainDetectOptions) => Promise<DetectedToolchain[]>
+  getStartupResults: () => Promise<ToolchainStartupScanResult>
+  getPathDiagnostics: (forceRefresh?: boolean) => Promise<ToolchainPathDiagnostics>
+  browseBinary: (defaultPath?: string) => Promise<string | null>
   getDefaultDefinitions: () => Promise<ToolchainDefinition[]>
 }
 
@@ -786,8 +792,11 @@ const api: ElectronAPI = {
   },
 
   toolchain: {
-    detectOne: (definition) => ipcRenderer.invoke('toolchain:detectOne', definition),
-    detectAll: (definitions) => ipcRenderer.invoke('toolchain:detectAll', definitions),
+    detectOne: (definition, customPath) => ipcRenderer.invoke('toolchain:detectOne', definition, customPath),
+    detectAll: (definitions, options) => ipcRenderer.invoke('toolchain:detectAll', definitions, options),
+    getStartupResults: () => ipcRenderer.invoke('toolchain:getStartupResults'),
+    getPathDiagnostics: (forceRefresh) => ipcRenderer.invoke('toolchain:getPathDiagnostics', forceRefresh),
+    browseBinary: (defaultPath) => ipcRenderer.invoke('toolchain:browseBinary', defaultPath),
     getDefaultDefinitions: () => ipcRenderer.invoke('toolchain:getDefaultDefinitions'),
   },
 

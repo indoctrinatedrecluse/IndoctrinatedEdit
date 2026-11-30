@@ -2,7 +2,6 @@ import * as monaco from 'monaco-editor'
 import { ExtensionManifest } from '../extensionTypes'
 import { flutterSnippets } from './flutterSnippets'
 import { toolchainService } from '../../services/toolchainService'
-import { notificationService } from '../../services/notificationService'
 
 export const flutterExtensionManifest: ExtensionManifest = {
   id: 'indoctrinated.ext.flutter-dart-pack',
@@ -70,20 +69,10 @@ export function registerFlutterExtension(monacoInstance: typeof monaco): monaco.
 }
 
 export function triggerFlutterToolchainCheck() {
-  let unsubscribe: (() => void) | undefined
-  unsubscribe = toolchainService.onDidDetect((results) => {
-    const flutterToolchain = results.find((tc) => tc.language === 'dart')
-    if (flutterToolchain) {
-      if (!flutterToolchain.found) {
-        notificationService.notifyMissingToolchain(
-          'Flutter & Dart Mobile/Desktop Suite',
-          'Flutter SDK / Dart',
-          'https://flutter.dev/docs/get-started/install'
-        )
-      }
-      unsubscribe?.()
-    }
+  toolchainService.watchMissingToolchain({
+    toolchainId: 'toolchain.flutter',
+    extensionName: 'Flutter & Dart Mobile/Desktop Suite',
+    compilerLabel: 'Flutter SDK / Dart',
+    downloadUrl: 'https://flutter.dev/docs/get-started/install',
   })
-
-  toolchainService.detectOne('toolchain.flutter').catch(() => {})
 }

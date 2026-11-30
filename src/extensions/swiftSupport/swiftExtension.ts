@@ -83,20 +83,10 @@ export function registerSwiftExtension(monacoInstance: typeof monaco) {
 }
 
 export function triggerSwiftToolchainCheck() {
-  let unsubscribe: (() => void) | undefined
-  unsubscribe = toolchainService.onDidDetect((results) => {
-    const swiftToolchain = results.find((tc) => tc.language === 'swift')
-    if (swiftToolchain) {
-      if (!swiftToolchain.found) {
-        notificationService.notifyMissingToolchain(
-          'Native Apple & Swift Suite',
-          'swiftc / swift / Xcode',
-          'https://www.swift.org/install/'
-        )
-      }
-      unsubscribe?.()
-    }
+  toolchainService.watchMissingToolchain({
+    toolchainId: 'toolchain.swift',
+    extensionName: 'Native Apple & Swift Suite',
+    compilerLabel: 'swiftc / swift / Xcode',
+    downloadUrl: 'https://www.swift.org/install/',
   })
-
-  toolchainService.detectOne('toolchain.swift').catch(() => {})
 }

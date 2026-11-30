@@ -130,20 +130,10 @@ export function registerLogicFormalExtension(monacoInstance: typeof monaco): mon
 }
 
 export function triggerLogicFormalToolchainCheck() {
-  let unsubscribe: (() => void) | undefined
-  unsubscribe = toolchainService.onDidDetect((results) => {
-    const prologTc = results.find((tc) => tc.language === 'prolog')
-    if (prologTc) {
-      if (!prologTc.found) {
-        notificationService.notifyMissingToolchain(
-          'Logic Programming & Formal Methods Suite',
-          'swipl / sbcl / racket / lean',
-          'https://www.swi-prolog.org/Download.html'
-        )
-      }
-      unsubscribe?.()
-    }
+  toolchainService.watchMissingToolchain({
+    toolchainId: 'toolchain.prolog',
+    extensionName: 'Logic Programming & Formal Methods Suite',
+    compilerLabel: 'swipl / sbcl / racket / lean',
+    downloadUrl: 'https://www.swi-prolog.org/Download.html',
   })
-
-  toolchainService.detectOne('toolchain.prolog').catch(() => {})
 }

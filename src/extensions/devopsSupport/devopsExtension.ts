@@ -100,6 +100,17 @@ export function registerDevopsExtension(monacoInstance: typeof monaco): monaco.I
     versionPattern: '(?:Terraform|OpenTofu)\\s+v([0-9]+\\.[0-9]+\\.[0-9]+)',
     downloadUrl: 'https://opentofu.org',
     description: 'Infrastructure as Code tool for declarative cloud provisioning',
+    wellKnownPaths: {
+      win32: [
+        'C:\\Program Files\\Terraform*',
+        'C:\\Program Files\\OpenTofu*',
+        '%USERPROFILE%\\scoop\\apps\\terraform\\current',
+        '%USERPROFILE%\\scoop\\apps\\opentofu\\current',
+        '%ProgramData%\\chocolatey\\bin',
+      ],
+      darwin: ['/opt/homebrew/bin', '/usr/local/bin'],
+      linux: ['/usr/local/bin', '/usr/bin', '/snap/bin'],
+    },
   })
 
   toolchainService.registerToolchain({
@@ -111,6 +122,16 @@ export function registerDevopsExtension(monacoInstance: typeof monaco): monaco.I
     versionPattern: '(?:Docker|podman)\\s+version\\s+([0-9]+\\.[0-9]+\\.[0-9]+)',
     downloadUrl: 'https://www.docker.com',
     description: 'Container application development and virtualization engine',
+    wellKnownPaths: {
+      win32: [
+        'C:\\Program Files\\Docker\\Docker\\resources\\bin',
+        'C:\\Program Files\\RedHat\\Podman',
+        '%USERPROFILE%\\.rd\\bin',
+        '%ProgramData%\\chocolatey\\bin',
+      ],
+      darwin: ['/Applications/Docker.app/Contents/Resources/bin', '/opt/homebrew/bin', '/usr/local/bin', '~/.rd/bin'],
+      linux: ['/usr/bin', '/usr/local/bin', '/snap/bin'],
+    },
   })
 
   return disposables

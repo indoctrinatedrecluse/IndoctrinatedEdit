@@ -2,7 +2,6 @@ import * as monaco from 'monaco-editor'
 import { ExtensionManifest } from '../extensionTypes'
 import { phpSnippets } from './phpSnippets'
 import { toolchainService } from '../../services/toolchainService'
-import { notificationService } from '../../services/notificationService'
 
 export const phpExtensionManifest: ExtensionManifest = {
   id: 'indoctrinated.ext.php-laravel-pack',
@@ -70,20 +69,10 @@ export function registerPhpExtension(monacoInstance: typeof monaco): monaco.IDis
 }
 
 export function triggerPhpToolchainCheck() {
-  let unsubscribe: (() => void) | undefined
-  unsubscribe = toolchainService.onDidDetect((results) => {
-    const phpToolchain = results.find((tc) => tc.language === 'php')
-    if (phpToolchain) {
-      if (!phpToolchain.found) {
-        notificationService.notifyMissingToolchain(
-          'PHP & Laravel Ecosystem Suite',
-          'php / composer',
-          'https://www.php.net/downloads'
-        )
-      }
-      unsubscribe?.()
-    }
+  toolchainService.watchMissingToolchain({
+    toolchainId: 'toolchain.php',
+    extensionName: 'PHP & Laravel Ecosystem Suite',
+    compilerLabel: 'php / composer',
+    downloadUrl: 'https://www.php.net/downloads',
   })
-
-  toolchainService.detectOne('toolchain.php').catch(() => {})
 }

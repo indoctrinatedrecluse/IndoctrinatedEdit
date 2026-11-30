@@ -592,9 +592,9 @@ export class AntigravityAcpClient {
           version: (() => {
             try {
               // eslint-disable-next-line @typescript-eslint/no-var-requires
-              return require('electron')?.app?.getVersion?.() || '6.3.0'
+              return require('electron')?.app?.getVersion?.() || '6.3.1'
             } catch {
-              return '6.3.0'
+              return '6.3.1'
             }
           })(),
         },

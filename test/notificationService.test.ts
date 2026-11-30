@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest'
-import { notificationService } from '../src/services/notificationService'
+import { notificationService, NotificationService } from '../src/services/notificationService'
 
 describe('NotificationService', () => {
   beforeEach(() => {
@@ -80,5 +80,36 @@ describe('NotificationService', () => {
     expect(notifs[0].title).toBe('Go Universal Suite: Compiler Missing')
     expect(notifs[0].actions?.length).toBe(1)
     expect(notifs[0].actions?.[0].label).toBe('Download go')
+    expect(notifs[0].actions?.[0].url).toBe('https://go.dev/dl/')
+  })
+
+  it('guarantees a fallback download URL and preserves download actions across persistence', () => {
+    const store = new Map<string, string>()
+    const origWindow = (globalThis as any).window
+    ;(globalThis as any).window = {
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => store.set(k, v),
+        removeItem: (k: string) => store.delete(k),
+      },
+      open: () => null,
+    }
+
+    try {
+      const svc1 = new (NotificationService as any)() as NotificationService
+      svc1.dismissAll()
+      svc1.notifyMissingToolchain('C/C++ Universal Engine', 'g++ / clang++ / cl', '', {
+        toolchainId: 'toolchain.cpp',
+      })
+
+      const svc2 = new (NotificationService as any)() as NotificationService
+      const reloaded = svc2.getNotifications().find((n) => n.id === 'missing-toolchain-g++ / clang++ / cl')
+      expect(reloaded).toBeDefined()
+      expect(reloaded?.actions?.length).toBe(1)
+      expect(reloaded?.actions?.[0].url).toContain('https://')
+      expect(typeof reloaded?.actions?.[0].onClick).toBe('function')
+    } finally {
+      ;(globalThis as any).window = origWindow
+    }
   })
 })

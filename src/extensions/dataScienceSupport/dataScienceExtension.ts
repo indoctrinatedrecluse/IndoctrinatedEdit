@@ -94,8 +94,18 @@ export function registerDataScienceExtension(monacoInstance: typeof monaco) {
     language: 'scala',
     binaryNames: ['scala', 'scalac', 'sbt'],
     versionFlag: '-version',
-    versionPattern: 'Scala\\s+code\\s+runner\\s+version\\s+([0-9]+\\.[0-9]+\\.[0-9]+)',
+    versionPattern: '(?:Scala\\s+code\\s+runner\\s+version|Scala\\s+compiler\\s+version|sbt\\s+version\\s+in\\s+this\\s+project:)\\s*([0-9]+\\.[0-9]+\\.[0-9]+)',
     downloadUrl: 'https://www.scala-lang.org',
     description: 'Object-oriented and functional language running on the JVM',
+    wellKnownPaths: {
+      win32: [
+        '%LOCALAPPDATA%\\Coursier\\data\\bin',
+        'C:\\Program Files\\scala*\\bin',
+        '%USERPROFILE%\\scoop\\apps\\scala*\\current\\bin',
+        '%ProgramData%\\chocolatey\\bin',
+      ],
+      darwin: ['~/Library/Application Support/Coursier/bin', '~/.local/share/coursier/bin', '~/.sdkman/candidates/scala/current/bin', '~/.sdkman/candidates/sbt/current/bin', '/opt/homebrew/bin'],
+      linux: ['~/.local/share/coursier/bin', '~/.sdkman/candidates/scala/current/bin', '~/.sdkman/candidates/sbt/current/bin', '/usr/local/bin', '/usr/bin'],
+    },
   })
 }

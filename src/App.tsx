@@ -14,6 +14,7 @@ import { LicenseModal } from './components/Modals/LicenseModal'
 import { ShortcutsModal } from './components/Modals/ShortcutsModal'
 import { TerminalConfigModal } from './components/Modals/TerminalConfigModal'
 import { RunConfigModal } from './components/Modals/RunConfigModal'
+import { ToolchainManagerModal } from './components/Modals/ToolchainManagerModal'
 import { RunWithArgsModal } from './components/Modals/RunWithArgsModal'
 import { UnsavedChangesModal } from './components/Modals/UnsavedChangesModal'
 import { UpdateModal } from './components/Modals/UpdateModal'
@@ -819,8 +820,24 @@ export const App: React.FC = () => {
       }
     })
 
-    // Non-blocking background toolchain detection (idle time)
-    toolchainService.scheduleBackgroundDetection(1500)
+    // Synchronize with startup splash-screen toolchain scan (non-blocking)
+    toolchainService.scheduleBackgroundDetection(0)
+
+    const onOpenToolchainManager = () => setIsToolchainManagerOpen(true)
+    const onRescanToolchains = () => {
+      toolchainService.forceRescanAll().then((res) => {
+        const count = res.filter((t) => t.found).length
+        notificationService.notifySuccess(
+          'Toolchain Scan Complete',
+          `Detected ${count} of ${res.length} compilers and runtime SDKs.`,
+          'Toolchain Auto-Detect'
+        )
+      }).catch((err) => {
+        notificationService.notifyError('Toolchain Rescan Failed', err, 'Toolchain Auto-Detect')
+      })
+    }
+    window.addEventListener('indoctrinated:open-toolchain-manager', onOpenToolchainManager)
+    window.addEventListener('indoctrinated:rescan-toolchains', onRescanToolchains)
 
     // Asynchronously restore previous workspace session (last opened project and files)
     sessionService.restoreSession(demoFiles, initialTabs, initialFileContents, getLanguageFromFilename)
@@ -845,6 +862,8 @@ export const App: React.FC = () => {
     return () => {
       clearTimeout(fallbackTimer)
       unsubscribeUpdater()
+      window.removeEventListener('indoctrinated:open-toolchain-manager', onOpenToolchainManager)
+      window.removeEventListener('indoctrinated:rescan-toolchains', onRescanToolchains)
     }
   }, [])
 
@@ -1283,6 +1302,7 @@ export const App: React.FC = () => {
   const [bottomPanelTab, setBottomPanelTab] = useState<BottomPanelTab>('terminal')
   const [isTerminalConfigOpen, setIsTerminalConfigOpen] = useState<boolean>(false)
   const [isRunConfigOpen, setIsRunConfigOpen] = useState<boolean>(false)
+  const [isToolchainManagerOpen, setIsToolchainManagerOpen] = useState<boolean>(false)
   const [isRunWithArgsOpen, setIsRunWithArgsOpen] = useState<boolean>(false)
   const [notifications, setNotifications] = useState<NotificationItem[]>(() => notificationService.getNotifications())
 
@@ -1671,6 +1691,8 @@ export const App: React.FC = () => {
       ...themeCommands,
 
       // Git & Toolchain
+      { id: 'toolchain.manage', title: 'Toolchain: Open Compiler & SDK Studio...', category: 'Toolchain', description: 'Inspect detected compilers, custom binary overrides, download links, and system PATH diagnostics', handler: () => setIsToolchainManagerOpen(true) },
+      { id: 'toolchain.rescan', title: 'Toolchain: Re-scan Compilers & Refresh System PATH', category: 'Toolchain', description: 'Refresh OS Registry & PATH and re-detect all installed compilers and SDKs', handler: async () => { const res = await toolchainService.forceRescanAll(); const found = res.filter((r) => r.found).length; notificationService.notifySuccess('Toolchain Scan Complete', `Detected ${found} of ${res.length} compilers and runtime SDKs.`, 'Toolchain Auto-Detect') } },
       { id: 'git.refresh', title: 'Git: Refresh Repository Status', category: 'Git', description: 'Re-query git status for all files', handler: refreshGitStatus },
       { id: 'git.graph', title: 'Git: Open Interactive Commit Graph & Branch Tree', category: 'Git', description: 'View full visual DAG commit tree and merge branches', handler: () => setActiveView('git') },
       { id: 'git.ghWorkflows', title: 'Git: View GitHub Actions Workflow Runs (gh run list)', category: 'Git', description: 'Inspect CI/CD status and workflow jobs via GitHub CLI', handler: () => { setActiveView('git'); notificationService.notifyInfo('GitHub CLI', 'Inspecting GitHub Actions workflows in Source Control dock'); } },
@@ -2251,7 +2273,7 @@ export const App: React.FC = () => {
             setIsLicenseOpen(false)
           }
         }}
-        version="6.3.0"
+        version="6.3.1"
         isForceLockout={isLicenseLockout}
       />
 
@@ -2294,6 +2316,12 @@ export const App: React.FC = () => {
       <AiKeyVaultModal
         isOpen={isAiKeyVaultOpen}
         onClose={() => setIsAiKeyVaultOpen(false)}
+      />
+
+      {/* Compiler & SDK Toolchain Studio Modal */}
+      <ToolchainManagerModal
+        isOpen={isToolchainManagerOpen}
+        onClose={() => setIsToolchainManagerOpen(false)}
       />
 
       <style>{`

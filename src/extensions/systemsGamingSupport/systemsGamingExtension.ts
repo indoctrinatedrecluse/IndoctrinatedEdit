@@ -107,6 +107,11 @@ export function registerSystemsGamingExtension(monacoInstance: typeof monaco): m
     versionPattern: 'odin\\s+version\\s+([a-zA-Z0-9._-]+)',
     downloadUrl: 'https://odin-lang.org',
     description: 'Fast, data-oriented programming language with built-in SOA and vendor libraries',
+    wellKnownPaths: {
+      win32: ['C:\\odin*', 'C:\\Program Files\\Odin*', '%USERPROFILE%\\scoop\\apps\\odin\\current', '%ProgramData%\\chocolatey\\bin'],
+      darwin: ['/opt/homebrew/bin', '/usr/local/bin', '~/.local/bin'],
+      linux: ['/usr/local/bin', '/usr/bin', '~/.local/bin'],
+    },
   })
 
   // Register toolchain for Nim
@@ -119,6 +124,11 @@ export function registerSystemsGamingExtension(monacoInstance: typeof monaco): m
     versionPattern: 'Nim\\s+Compiler\\s+Version\\s+([0-9]+\\.[0-9]+\\.[0-9]+)',
     downloadUrl: 'https://nim-lang.org',
     description: 'Expressive, efficient, systems-oriented compiled language',
+    wellKnownPaths: {
+      win32: ['%USERPROFILE%\\.nimble\\bin', 'C:\\nim*\\bin', '%USERPROFILE%\\scoop\\apps\\nim\\current\\bin', '%ProgramData%\\chocolatey\\bin'],
+      darwin: ['~/.nimble/bin', '/opt/homebrew/bin', '/usr/local/bin'],
+      linux: ['~/.nimble/bin', '/usr/local/bin', '/usr/bin'],
+    },
   })
 
   return disposables

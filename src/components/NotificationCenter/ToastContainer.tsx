@@ -148,7 +148,7 @@ export const ToastContainer: React.FC = () => {
                       key={idx}
                       className={`toast-action-btn ${act.primary ? 'primary' : 'secondary'}`}
                       onClick={() => {
-                        act.onClick()
+                        act.onClick?.()
                         handleDismiss(toast.id)
                       }}
                     >

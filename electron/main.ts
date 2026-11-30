@@ -52,8 +52,15 @@ import {
 import {
   detectToolchain,
   detectAllToolchains,
+  getSystemPathDiagnostics,
+  refreshSystemPathSnapshot,
   DEFAULT_TOOLCHAINS,
 } from './toolchain-service'
+import type {
+  ToolchainDefinition,
+  ToolchainDetectOptions,
+  ToolchainStartupScanResult,
+} from '../packages/sdk/types'
 import { terminalService } from './terminal-service'
 import { updateService } from './update-service'
 import { antigravityAcpClient, setupAntigravityAcpIPC } from './antigravity-acp-service'
@@ -85,6 +92,68 @@ if (!gotSingleInstanceLock) {
 
 let win: BrowserWindow | null = null
 let splashWin: BrowserWindow | null = null
+let isSplashDomReady = false
+let latestSplashStage: { text: string; progress?: number; detail?: string } | null = null
+let startupToolchainPromise: Promise<ToolchainStartupScanResult> | null = null
+
+function dispatchToSplash(payload: unknown) {
+  if (splashWin && !splashWin.isDestroyed() && isSplashDomReady) {
+    splashWin.webContents
+      .executeJavaScript(`window.postMessage(${JSON.stringify(payload)}, '*')`)
+      .catch(() => {})
+  }
+}
+
+function sendSplashStage(payload: { text: string; progress?: number; detail?: string }) {
+  latestSplashStage = payload
+  dispatchToSplash({ type: 'boot-stage', ...payload })
+}
+
+function startStartupToolchainScan(): Promise<ToolchainStartupScanResult> {
+  if (startupToolchainPromise) return startupToolchainPromise
+
+  const startedAt = Date.now()
+  startupToolchainPromise = (async (): Promise<ToolchainStartupScanResult> => {
+    sendSplashStage({
+      text: 'Refreshing system PATH & compiler registry...',
+      progress: 18,
+      detail: 'Resolving compilers & SDKs',
+    })
+
+    const diagnostics = await getSystemPathDiagnostics(true)
+
+    const results = await detectAllToolchains(DEFAULT_TOOLCHAINS, {
+      forceRefresh: false,
+      source: 'startup',
+      concurrency: 6,
+      onProgress: ({ completed, total, currentName, foundCount }) => {
+        const pct = total > 0 ? Math.min(92, Math.round(22 + (completed / total) * 70)) : 90
+        sendSplashStage({
+          text: `Scanning toolchains (${completed}/${total}): ${currentName}`,
+          progress: pct,
+          detail: `${foundCount} installed detected`,
+        })
+      },
+    })
+
+    const scanTimeMs = Date.now() - startedAt
+    const foundTotal = results.filter((r) => r.found).length
+    sendSplashStage({
+      text: `Detected ${foundTotal} toolchains · Mounting workspace...`,
+      progress: 96,
+      detail: `Completed in ${scanTimeMs}ms`,
+    })
+
+    return {
+      results,
+      diagnostics,
+      scanTimeMs,
+      completedAt: Date.now(),
+    }
+  })()
+
+  return startupToolchainPromise
+}
 
 function createSplashWindow() {
   splashWin = new BrowserWindow({
@@ -108,9 +177,22 @@ function createSplashWindow() {
 
   const publicDir = process.env.VITE_PUBLIC || path.join(__dirname, '../public')
   const splashPath = path.join(publicDir, 'splash.html')
+  isSplashDomReady = false
+  latestSplashStage = null
   splashWin.loadFile(splashPath)
+  splashWin.webContents.once('did-finish-load', () => {
+    isSplashDomReady = true
+    if (latestSplashStage) {
+      dispatchToSplash({ type: 'boot-stage', ...latestSplashStage })
+    }
+  })
   splashWin.once('ready-to-show', () => {
     splashWin?.show()
+    sendSplashStage({
+      text: 'Initializing Liquid Glass Engine...',
+      progress: 10,
+      detail: 'Bootstrapping services',
+    })
   })
 }
 
@@ -170,11 +252,24 @@ function createWindow() {
     win.loadFile(path.join(RENDERER_DIST, 'index.html'))
   }
 
-  // Smooth transition from Splash Screen to Main Window when React DOM is fully ready
+  // Smooth transition from Splash Screen to Main Window when React DOM & startup toolchain checks are ready
   let hasShownMainWindow = false
-  const showMainWindow = () => {
+  let isRevealingMainWindow = false
+  const showMainWindow = async () => {
+    if (hasShownMainWindow || isRevealingMainWindow) return
+    isRevealingMainWindow = true
+
+    // Give the boot-time toolchain scan a brief bounded window to finish while splash is up
+    if (startupToolchainPromise) {
+      await Promise.race([
+        startupToolchainPromise.catch(() => null),
+        new Promise((resolve) => setTimeout(resolve, 2500)),
+      ])
+    }
+
     if (hasShownMainWindow) return
     hasShownMainWindow = true
+    sendSplashStage({ text: 'Ready!', progress: 100, detail: 'Launching workspace' })
 
     if (splashWin && !splashWin.isDestroyed()) {
       // Reveal main window while splash is still on top so it paints underneath
@@ -186,7 +281,7 @@ function createWindow() {
       }
 
       // Smoothly fade out the splash card
-      splashWin.webContents.postMessage('fade-out', '*')
+      dispatchToSplash('fade-out')
       setTimeout(() => {
         if (splashWin && !splashWin.isDestroyed()) {
           splashWin.destroy()
@@ -204,12 +299,14 @@ function createWindow() {
   }
 
   // Safety fallback: reveal window after 8s if renderer hangs
-  const safetyTimeout = setTimeout(showMainWindow, 8000)
+  const safetyTimeout = setTimeout(() => {
+    void showMainWindow()
+  }, 8000)
 
   ipcMain.removeHandler('app:ready')
   ipcMain.handle('app:ready', () => {
     clearTimeout(safetyTimeout)
-    showMainWindow()
+    void showMainWindow()
   })
 
   // Window control event forwarders
@@ -645,15 +742,54 @@ setupAntigravityAcpIPC(ipcMain, () => win)
 // ==========================================
 // Compiler & SDK Auto-Detection IPC Handlers
 // ==========================================
-ipcMain.handle('toolchain:detectOne', async (_, definition) => {
-  return await detectToolchain(definition)
+ipcMain.handle('toolchain:detectOne', async (_, definition: ToolchainDefinition, customPath?: string) => {
+  await refreshSystemPathSnapshot(false)
+  return await detectToolchain(definition, { customPath, source: 'live' })
 })
 
-ipcMain.handle('toolchain:detectAll', async (_, customDefinitions) => {
-  const definitions = customDefinitions && customDefinitions.length > 0
-    ? customDefinitions
-    : DEFAULT_TOOLCHAINS
-  return await detectAllToolchains(definitions)
+ipcMain.handle(
+  'toolchain:detectAll',
+  async (_, customDefinitions?: ToolchainDefinition[], options?: ToolchainDetectOptions) => {
+    const definitions =
+      customDefinitions && customDefinitions.length > 0
+        ? customDefinitions
+        : DEFAULT_TOOLCHAINS
+    return await detectAllToolchains(definitions, {
+      forceRefresh: options?.forceRefresh ?? true,
+      customPaths: options?.customPaths,
+      source: 'live',
+    })
+  }
+)
+
+ipcMain.handle('toolchain:getStartupResults', async () => {
+  return await startStartupToolchainScan()
+})
+
+ipcMain.handle('toolchain:getPathDiagnostics', async (_, forceRefresh?: boolean) => {
+  return await getSystemPathDiagnostics(Boolean(forceRefresh))
+})
+
+ipcMain.handle('toolchain:browseBinary', async (_, defaultPath?: string) => {
+  const filters =
+    process.platform === 'win32'
+      ? [
+          { name: 'Executables', extensions: ['exe', 'cmd', 'bat', 'com'] },
+          { name: 'All Files', extensions: ['*'] },
+        ]
+      : [{ name: 'All Files', extensions: ['*'] }]
+  const targetWin = win && !win.isDestroyed() ? win : BrowserWindow.getFocusedWindow() || undefined
+  const opts: Electron.OpenDialogOptions = {
+    title: 'Select Compiler or Runtime Executable',
+    defaultPath: defaultPath || undefined,
+    properties: ['openFile'],
+    filters,
+  }
+  const result = targetWin
+    ? await dialog.showOpenDialog(targetWin, opts)
+    : await dialog.showOpenDialog(opts)
+  if (result.canceled || result.filePaths.length === 0) return null
+  return result.filePaths[0]
 })
 
 ipcMain.handle('toolchain:getDefaultDefinitions', async () => {
@@ -703,11 +839,13 @@ app.on('window-all-closed', () => {
 app.on('activate', () => {
   if (BrowserWindow.getAllWindows().length === 0) {
     createSplashWindow()
+    startStartupToolchainScan()
     createWindow()
   }
 })
 
 app.whenReady().then(() => {
   createSplashWindow()
+  startStartupToolchainScan()
   createWindow()
 })

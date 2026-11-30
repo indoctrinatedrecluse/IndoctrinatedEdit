@@ -90,22 +90,22 @@ export function registerShellScriptExtension(monacoInstance: typeof monaco) {
   // Register toolchains for Bash and PowerShell
   toolchainService.registerToolchain({
     id: 'toolchain.shell',
-    name: 'Bash / Zsh Shell',
+    name: 'POSIX Shell (Bash / Zsh)',
     language: 'shell',
     binaryNames: ['bash', 'zsh', 'sh'],
     versionFlag: '--version',
-    versionPattern: '(?:bash|zsh)\\s+.*([0-9]+\\.[0-9]+(?:\\.[0-9]+)?)',
+    versionPattern: '(?:GNU\\s+bash,\\s+version|zsh)\\s+([0-9]+\\.[0-9]+(?:\\.[0-9]+)?)',
     downloadUrl: 'https://www.gnu.org/software/bash/',
     description: 'Unix shell and command language interpreter',
   })
 
   toolchainService.registerToolchain({
     id: 'toolchain.powershell',
-    name: 'PowerShell Core',
+    name: 'PowerShell (pwsh / Windows PowerShell)',
     language: 'powershell',
     binaryNames: ['pwsh', 'powershell'],
-    versionFlag: '--version',
-    versionPattern: 'PowerShell\\s+([0-9]+\\.[0-9]+\\.[0-9]+)',
+    versionFlag: '-NoProfile -Command $PSVersionTable.PSVersion.ToString()',
+    versionPattern: '([0-9]+\\.[0-9]+(?:\\.[0-9]+)?)',
     downloadUrl: 'https://github.com/PowerShell/PowerShell',
     description: 'Cross-platform task automation and configuration management framework',
   })

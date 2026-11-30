@@ -109,20 +109,10 @@ export function registerWeb3Extension(monacoInstance: typeof monaco): monaco.IDi
 }
 
 export function triggerWeb3ToolchainCheck() {
-  let unsubscribe: (() => void) | undefined
-  unsubscribe = toolchainService.onDidDetect((results) => {
-    const solToolchain = results.find((tc) => tc.language === 'solidity')
-    if (solToolchain) {
-      if (!solToolchain.found) {
-        notificationService.notifyMissingToolchain(
-          'Web3 & Smart Contracts Suite',
-          'solc / forge / foundry',
-          'https://book.getfoundry.sh/getting-started/installation'
-        )
-      }
-      unsubscribe?.()
-    }
+  toolchainService.watchMissingToolchain({
+    toolchainId: 'toolchain.solidity',
+    extensionName: 'Web3 & Smart Contracts Suite',
+    compilerLabel: 'solc / forge / foundry',
+    downloadUrl: 'https://book.getfoundry.sh/getting-started/installation',
   })
-
-  toolchainService.detectOne('toolchain.solidity').catch(() => {})
 }

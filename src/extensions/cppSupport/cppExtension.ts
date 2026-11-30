@@ -2,7 +2,6 @@ import * as monaco from 'monaco-editor'
 import { ExtensionManifest } from '../extensionTypes'
 import { cppSnippets } from './cppSnippets'
 import { toolchainService } from '../../services/toolchainService'
-import { notificationService } from '../../services/notificationService'
 
 export const cppExtensionManifest: ExtensionManifest = {
   id: 'indoctrinated.ext.cpp-pack',
@@ -86,23 +85,10 @@ export function registerCppExtension(monacoInstance: typeof monaco): monaco.IDis
 }
 
 export function triggerCppToolchainCheck() {
-  let unsubscribe: (() => void) | undefined
-  unsubscribe = toolchainService.onDidDetect((results) => {
-    const cppToolchain = results.find((tc) => tc.language === 'cpp')
-    if (cppToolchain) {
-      if (!cppToolchain.found) {
-        notificationService.notifyMissingToolchain(
-          'C/C++ Universal Engine',
-          'g++ / clang++ / cl',
-          'https://visualstudio.microsoft.com/visual-cpp-build-tools/'
-        )
-      }
-      unsubscribe?.()
-    }
-  })
-
-  // Trigger single non-blocking check
-  toolchainService.detectOne('toolchain.cpp').catch(() => {
-    // If detection fails or running in web, listener will catch
+  toolchainService.watchMissingToolchain({
+    toolchainId: 'toolchain.cpp',
+    extensionName: 'C/C++ Universal Engine',
+    compilerLabel: 'g++ / clang++ / cl',
+    downloadUrl: 'https://www.msys2.org/',
   })
 }

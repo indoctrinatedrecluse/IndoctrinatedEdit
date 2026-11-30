@@ -2,7 +2,6 @@ import * as monaco from 'monaco-editor'
 import { ExtensionManifest } from '../extensionTypes'
 import { goSnippets } from './goSnippets'
 import { toolchainService } from '../../services/toolchainService'
-import { notificationService } from '../../services/notificationService'
 
 export const goExtensionManifest: ExtensionManifest = {
   id: 'indoctrinated.ext.go-pack',
@@ -60,23 +59,10 @@ export function registerGoExtension(monacoInstance: typeof monaco) {
 }
 
 export function triggerGoToolchainCheck() {
-  let unsubscribe: (() => void) | undefined
-  unsubscribe = toolchainService.onDidDetect((results) => {
-    const goToolchain = results.find((tc) => tc.language === 'go')
-    if (goToolchain) {
-      if (!goToolchain.found) {
-        notificationService.notifyMissingToolchain(
-          'Go Universal Suite',
-          'go',
-          'https://go.dev/dl/'
-        )
-      }
-      unsubscribe?.()
-    }
-  })
-
-  // Trigger single non-blocking check
-  toolchainService.detectOne('toolchain.go').catch(() => {
-    // If detection fails or running in web, listener will catch
+  toolchainService.watchMissingToolchain({
+    toolchainId: 'toolchain.go',
+    extensionName: 'Go Universal Suite',
+    compilerLabel: 'go',
+    downloadUrl: 'https://go.dev/dl/',
   })
 }

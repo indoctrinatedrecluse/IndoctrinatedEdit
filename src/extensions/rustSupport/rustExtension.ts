@@ -2,7 +2,6 @@ import * as monaco from 'monaco-editor'
 import { ExtensionManifest } from '../extensionTypes'
 import { rustSnippets } from './rustSnippets'
 import { toolchainService } from '../../services/toolchainService'
-import { notificationService } from '../../services/notificationService'
 
 export const rustExtensionManifest: ExtensionManifest = {
   id: 'indoctrinated.ext.rust-pack',
@@ -60,23 +59,10 @@ export function registerRustExtension(monacoInstance: typeof monaco) {
 }
 
 export function triggerRustToolchainCheck() {
-  let unsubscribe: (() => void) | undefined
-  unsubscribe = toolchainService.onDidDetect((results) => {
-    const rustToolchain = results.find((tc) => tc.language === 'rust')
-    if (rustToolchain) {
-      if (!rustToolchain.found) {
-        notificationService.notifyMissingToolchain(
-          'Rust Ecosystem Extension',
-          'rustc / cargo',
-          'https://rustup.rs'
-        )
-      }
-      unsubscribe?.()
-    }
-  })
-
-  // Trigger single non-blocking check
-  toolchainService.detectOne('toolchain.rust').catch(() => {
-    // If detection fails or running in web, listener will catch
+  toolchainService.watchMissingToolchain({
+    toolchainId: 'toolchain.rust',
+    extensionName: 'Rust Ecosystem Extension',
+    compilerLabel: 'rustc / cargo',
+    downloadUrl: 'https://rustup.rs',
   })
 }

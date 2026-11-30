@@ -2,7 +2,6 @@ import * as monaco from 'monaco-editor'
 import { ExtensionManifest } from '../extensionTypes'
 import { dotnetSnippets } from './dotnetSnippets'
 import { toolchainService } from '../../services/toolchainService'
-import { notificationService } from '../../services/notificationService'
 
 export const dotnetExtensionManifest: ExtensionManifest = {
   id: 'indoctrinated.ext.dotnet-pack',
@@ -81,23 +80,10 @@ export function registerDotnetExtension(monacoInstance: typeof monaco): monaco.I
 }
 
 export function triggerDotnetToolchainCheck() {
-  let unsubscribe: (() => void) | undefined
-  unsubscribe = toolchainService.onDidDetect((results) => {
-    const dotnetToolchain = results.find((tc) => tc.language === 'csharp')
-    if (dotnetToolchain) {
-      if (!dotnetToolchain.found) {
-        notificationService.notifyMissingToolchain(
-          '.NET & C# Enterprise Suite',
-          'dotnet (.NET SDK)',
-          'https://dotnet.microsoft.com/download'
-        )
-      }
-      unsubscribe?.()
-    }
-  })
-
-  // Trigger single non-blocking check
-  toolchainService.detectOne('toolchain.dotnet').catch(() => {
-    // If detection fails or running in web, listener will catch
+  toolchainService.watchMissingToolchain({
+    toolchainId: 'toolchain.dotnet',
+    extensionName: '.NET & C# Enterprise Suite',
+    compilerLabel: 'dotnet (.NET SDK)',
+    downloadUrl: 'https://dotnet.microsoft.com/download',
   })
 }

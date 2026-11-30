@@ -83,20 +83,10 @@ export function registerKotlinExtension(monacoInstance: typeof monaco) {
 }
 
 export function triggerKotlinToolchainCheck() {
-  let unsubscribe: (() => void) | undefined
-  unsubscribe = toolchainService.onDidDetect((results) => {
-    const kotlinToolchain = results.find((tc) => tc.language === 'kotlin')
-    if (kotlinToolchain) {
-      if (!kotlinToolchain.found) {
-        notificationService.notifyMissingToolchain(
-          'Kotlin & Android Multiplatform Suite',
-          'kotlinc / gradle',
-          'https://kotlinlang.org/docs/command-line.html'
-        )
-      }
-      unsubscribe?.()
-    }
+  toolchainService.watchMissingToolchain({
+    toolchainId: 'toolchain.kotlin',
+    extensionName: 'Kotlin & Android Multiplatform Suite',
+    compilerLabel: 'kotlinc / gradle',
+    downloadUrl: 'https://kotlinlang.org/docs/command-line.html',
   })
-
-  toolchainService.detectOne('toolchain.kotlin').catch(() => {})
 }

@@ -452,7 +452,7 @@ export const WebSocketView: React.FC = () => {
                 <textarea
                   className="cfg-input"
                   rows={2}
-                  placeholder='{"X-Client-Version": "6.3.0"}'
+                  placeholder='{"X-Client-Version": "6.3.1"}'
                   value={customHeadersJson}
                   onChange={(e) => {
                     setCustomHeadersJson(e.target.value)
