@@ -47,6 +47,10 @@ import {
   Download,
   Image as ImageIcon,
   Plus,
+  Activity,
+  Eye,
+  FileEdit,
+  Wrench,
 } from 'lucide-react'
 import { McpService } from '../../services/mcpService'
 import { AiCheckpointService, AiCheckpoint } from '../../services/aiCheckpointService'
@@ -441,6 +445,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const [expandedDiff, setExpandedDiff] = useState<NonNullable<AiToolResult['diff']> | null>(null)
   const [checkpoints, setCheckpoints] = useState<AiCheckpoint[]>([])
   const [isCheckpointsOpen, setIsCheckpointsOpen] = useState(false)
+  const [expandedSummaries, setExpandedSummaries] = useState<Record<string, boolean>>({})
 
   // Always keep a live ref to messages so async autonomous follow-ups never overwrite state with stale closures
   const messagesRef = useRef<AiChatMessage[]>(messages)
@@ -2795,7 +2800,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                       </div>
                     )}
                     {renderMessageContent(msg)}
-                    {!isUser && !isStreaming && msg.id !== 'welcome' && (
+                    {!isUser && !isStreaming && !msg.id.startsWith('welcome') && (
                       <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 6, opacity: 0.78 }}>
                         <button
                           className="code-action-btn glass-interactive"
@@ -2833,6 +2838,188 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                     )}
                   </div>
                 )}
+
+                {/* End-of-Run Telemetry Summary Dropdown */}
+                {!isUser && !isStreaming && !msg.id.startsWith('welcome') && (() => {
+                  const calls = msg.toolCalls || []
+                  const results = msg.toolResults || []
+                  if (calls.length === 0 && results.length === 0) return null
+
+                  const filesWritten: Array<{ path: string; added: number; removed: number; checkpointId?: string }> = []
+                  const filesRead: Array<{ path: string; count: number }> = []
+                  const commandsRun: Array<{ command: string; success?: boolean }> = []
+                  const seenWrite = new Map<string, number>()
+                  const seenRead = new Map<string, number>()
+
+                  for (const call of calls) {
+                    const name = (call.toolName || '').toLowerCase()
+                    const args = call.arguments || {}
+                    const targetPath = String(args.path || args.filePath || args.targetFile || '')
+                    const matchingRes = results.find((r) => r.toolCallId === call.id)
+
+                    if (name.includes('write') || name.includes('edit') || name.includes('replace')) {
+                      const fp = matchingRes?.diff?.filePath || targetPath
+                      if (fp) {
+                        const added = matchingRes?.diff?.newSnippet
+                          ? matchingRes.diff.newSnippet.split('\n').length
+                          : matchingRes?.diff?.fullContent
+                          ? matchingRes.diff.fullContent.split('\n').length
+                          : 0
+                        const removed = matchingRes?.diff?.originalSnippet
+                          ? matchingRes.diff.originalSnippet.split('\n').length
+                          : 0
+                        const cp = checkpoints.find((c) =>
+                          c.files.some((f) => f.filePath === fp || fp.endsWith(f.fileName))
+                        )
+                        const key = fp.toLowerCase()
+                        if (seenWrite.has(key)) {
+                          const entry = filesWritten[seenWrite.get(key)!]
+                          entry.added += added
+                          entry.removed += removed
+                          if (cp?.id) entry.checkpointId = cp.id
+                        } else {
+                          seenWrite.set(key, filesWritten.length)
+                          filesWritten.push({ path: fp, added, removed, checkpointId: cp?.id })
+                        }
+                      }
+                    } else if (name.includes('read') || name.includes('list') || name.includes('grep') || name.includes('find')) {
+                      const rp = targetPath || String(args.directoryPath || args.query || '')
+                      if (rp) {
+                        const key = rp.toLowerCase()
+                        if (seenRead.has(key)) {
+                          filesRead[seenRead.get(key)!].count += 1
+                        } else {
+                          seenRead.set(key, filesRead.length)
+                          filesRead.push({ path: rp, count: 1 })
+                        }
+                      }
+                    } else if (name.includes('command') || name.includes('run_') || name.includes('shell')) {
+                      const cmd = String(args.command || args.cmd || call.toolName)
+                      commandsRun.push({ command: cmd, success: matchingRes?.success })
+                    }
+                  }
+
+                  const isSummaryOpen = Boolean(expandedSummaries[msg.id])
+                  return (
+                    <div className="ai-run-summary-card">
+                      <button
+                        type="button"
+                        className="ai-run-summary-header glass-interactive"
+                        onClick={() =>
+                          setExpandedSummaries((prev) => ({ ...prev, [msg.id]: !isSummaryOpen }))
+                        }
+                      >
+                        <div className="ai-run-summary-left">
+                          <Activity size={11} className="text-cyan" />
+                          <span className="ai-run-summary-title">Run Summary</span>
+                          <div className="ai-run-summary-pills">
+                            {filesWritten.length > 0 && (
+                              <span className="ai-sum-pill write">
+                                <FileEdit size={9.5} />
+                                {filesWritten.length} written
+                              </span>
+                            )}
+                            {filesRead.length > 0 && (
+                              <span className="ai-sum-pill read">
+                                <Eye size={9.5} />
+                                {filesRead.length} inspected
+                              </span>
+                            )}
+                            {commandsRun.length > 0 && (
+                              <span className="ai-sum-pill cmd">
+                                <Terminal size={9.5} />
+                                {commandsRun.length} cmd{commandsRun.length > 1 ? 's' : ''}
+                              </span>
+                            )}
+                            <span className="ai-sum-pill tool">
+                              <Wrench size={9.5} />
+                              {calls.length} tool{calls.length > 1 ? 's' : ''}
+                            </span>
+                          </div>
+                        </div>
+                        {isSummaryOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                      </button>
+
+                      {isSummaryOpen && (
+                        <div className="ai-run-summary-body">
+                          {filesWritten.length > 0 && (
+                            <div className="ai-sum-section">
+                              <div className="ai-sum-label">Files Modified / Created ({filesWritten.length})</div>
+                              {filesWritten.map((fw, i) => (
+                                <div key={i} className="ai-sum-row">
+                                  <button
+                                    type="button"
+                                    className="ai-sum-file-btn glass-interactive"
+                                    onClick={() => onOpenFile?.(fw.path)}
+                                    title={fw.path}
+                                  >
+                                    <FileCode size={10} />
+                                    <span>{fw.path.split(/[/\\]/).pop() || fw.path}</span>
+                                  </button>
+                                  <div className="ai-sum-meta">
+                                    {(fw.added > 0 || fw.removed > 0) && (
+                                      <span className="ai-sum-delta">
+                                        <span className="add">+{fw.added}</span>{' '}
+                                        <span className="rem">-{fw.removed}</span>
+                                      </span>
+                                    )}
+                                    {fw.checkpointId && (
+                                      <button
+                                        type="button"
+                                        className="cp-rollback-btn glass-interactive"
+                                        onClick={() => handleRollbackCheckpoint(fw.checkpointId!)}
+                                      >
+                                        <RotateCcw size={9} />
+                                        <span>Rollback</span>
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          {filesRead.length > 0 && (
+                            <div className="ai-sum-section">
+                              <div className="ai-sum-label">Inspected ({filesRead.length})</div>
+                              <div className="ai-sum-chips">
+                                {filesRead.map((fr, i) => (
+                                  <button
+                                    key={i}
+                                    type="button"
+                                    className="ai-sum-file-btn glass-interactive"
+                                    onClick={() => onOpenFile?.(fr.path)}
+                                    title={fr.path}
+                                  >
+                                    <FileCode size={10} />
+                                    <span>{fr.path.split(/[/\\]/).pop() || fr.path}</span>
+                                    {fr.count > 1 && <em>×{fr.count}</em>}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                          {commandsRun.length > 0 && (
+                            <div className="ai-sum-section">
+                              <div className="ai-sum-label">Commands Executed ({commandsRun.length})</div>
+                              {commandsRun.map((c, i) => (
+                                <div key={i} className="ai-sum-row">
+                                  <code className="ai-sum-cmd">{c.command}</code>
+                                  {c.success !== undefined && (
+                                    <span className={`ai-sum-status ${c.success ? 'ok' : 'err'}`}>
+                                      {c.success ? 'ok' : 'failed'}
+                                    </span>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )
+                })()}
               </div>
             </div>
           )
@@ -3100,11 +3287,24 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             className="ai-textarea"
             placeholder={
               attachedContext
-                ? `Ask anything about ${attachedContext.fileName}... (Type @ to attach more, / for commands)`
-                : 'Ask AI agent... Type @ for editor context, / for commands (Enter to send)'
+                ? `Ask anything about ${attachedContext.fileName}... (Type @ to attach, / for commands, Ctrl+V image)`
+                : 'Ask AI agent... Type @ for context, / for commands, or paste image (Enter to send)'
             }
             value={inputText}
             onChange={(e) => handleInputChange(e.target.value)}
+            onPaste={(e) => {
+              const items = Array.from(e.clipboardData?.items || [])
+              for (const item of items) {
+                if (item.kind === 'file' && item.type.startsWith('image/')) {
+                  const f = item.getAsFile()
+                  if (f) {
+                    e.preventDefault()
+                    handleAttachImageFile(f)
+                    break
+                  }
+                }
+              }
+            }}
             onKeyDown={(e) => {
               if (mentionOpen && filteredMentions.length > 0) {
                 if (e.key === 'ArrowDown') {

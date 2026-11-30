@@ -171,16 +171,16 @@ describe('Auto-Updater Subsystem Tests', () => {
       // Mock updateInfo with an available update and matched asset
       ;(service as any).updateInfo = {
         updateAvailable: true,
-        currentVersion: '6.3.1',
-        latestVersion: '6.3.2',
-        releaseName: 'IndoctrinatedEdit 6.3.2',
+        currentVersion: '6.3.2',
+        latestVersion: '6.3.3',
+        releaseName: 'IndoctrinatedEdit 6.3.3',
         releaseNotes: 'Awesome new features',
         publishedAt: new Date().toISOString(),
-        releaseUrl: 'https://github.com/indoctrinatedrecluse/IndoctrinatedEdit/releases/v6.3.2',
+        releaseUrl: 'https://github.com/indoctrinatedrecluse/IndoctrinatedEdit/releases/v6.3.3',
         matchedAsset: {
           asset: {
-            name: 'IndoctrinatedEdit-6.3.2-Setup.exe',
-            browser_download_url: 'https://github.com/releases/download/v6.3.2/IndoctrinatedEdit-6.3.2-Setup.exe',
+            name: 'IndoctrinatedEdit-6.3.3-Setup.exe',
+            browser_download_url: 'https://github.com/releases/download/v6.3.3/IndoctrinatedEdit-6.3.3-Setup.exe',
             size: 80000000,
             content_type: 'application/x-msdos-program',
           },

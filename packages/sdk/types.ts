@@ -533,6 +533,7 @@ export interface AcpStatusInfo {
   pid?: number
   lastError?: string
   approvalMode?: AcpApprovalMode
+  supportsLoadSession?: boolean
 }
 
 export type AcpStreamEvent =
@@ -559,3 +560,65 @@ export type AcpStreamEvent =
   | { type: 'install_log'; line: string }
   | { type: 'error'; message: string }
   | { type: 'log'; line: string }
+
+export interface AcpTurnFileActivity {
+  path: string
+  kind: 'read' | 'write'
+  isNewFile?: boolean
+  addedLines?: number
+  removedLines?: number
+  count: number
+  checkpointId?: string
+  timestamp: number
+}
+
+export interface AcpTurnCommandActivity {
+  id: string
+  command: string
+  exitCode?: number | null
+  autoApproved?: boolean
+}
+
+export interface AcpTurnActivityCatalog {
+  filesRead: AcpTurnFileActivity[]
+  filesWritten: AcpTurnFileActivity[]
+  commandsRun: AcpTurnCommandActivity[]
+  autoApprovedCount: number
+  startedAt: number
+  completedAt?: number
+}
+
+export interface AcpStoredMessage {
+  id: string
+  role: 'user' | 'assistant'
+  content: string
+  thought?: string
+  toolCalls?: AcpToolCallUpdate[]
+  activity?: AcpTurnActivityCatalog
+  attachedContextLabel?: string
+  timestamp: number
+  stopReason?: string
+}
+
+export interface AcpWorkspaceThreadSummary {
+  id: string
+  workspacePath: string
+  title: string
+  createdAt: number
+  updatedAt: number
+  archived: boolean
+  messageCount: number
+  filesWrittenCount: number
+  filesReadCount: number
+  commandsCount: number
+  preview: string
+  acpSessionId?: string | null
+}
+
+export interface AcpWorkspaceThread extends AcpWorkspaceThreadSummary {
+  messages: AcpStoredMessage[]
+  planEntries?: AcpPlanEntry[]
+  approvalMode?: AcpApprovalMode
+  currentModeId?: string
+  currentModelId?: string
+}

@@ -39,12 +39,20 @@ import {
   Eye,
   FileEdit,
   Activity,
+  Archive,
+  Trash2,
+  MessageSquare,
 } from 'lucide-react'
 import { AntigravityIcon } from '../Brand/AntigravityIcon'
-import { antigravityAcpService, DEFAULT_ACP_PROFILES } from '../../services/antigravityAcpService'
+import {
+  antigravityAcpService,
+  buildWorkspaceHistoryContextPreamble,
+  DEFAULT_ACP_PROFILES,
+} from '../../services/antigravityAcpService'
 import { AiService } from '../../services/aiService'
 import { AiTokenizer } from '../../services/aiTokenizer'
 import { AiCheckpointService, AiCheckpoint } from '../../services/aiCheckpointService'
+import { DiagnosticsService } from '../../services/diagnosticsService'
 import {
   AcpAgentPresetId,
   AcpAgentProfile,
@@ -53,8 +61,11 @@ import {
   AcpPlanEntry,
   AcpSlashCommand,
   AcpStatusInfo,
+  AcpStoredMessage,
   AcpStreamEvent,
   AcpToolCallUpdate,
+  AcpWorkspaceThread,
+  AcpWorkspaceThreadSummary,
 } from '@sdk/types'
 import { SelectionInfo } from '../Editor/EditorHost'
 import { renderMarkdownBlock, splitMarkdownSegments } from '../../utils/markdownRenderer'
@@ -101,27 +112,29 @@ interface TurnActivityCatalog {
   completedAt?: number
 }
 
-interface StudioMessage {
-  id: string
-  role: 'user' | 'assistant'
-  content: string
-  thought?: string
-  toolCalls?: AcpToolCallUpdate[]
-  activity?: TurnActivityCatalog
-  attachedContextLabel?: string
-  timestamp: number
+interface StudioMessage extends AcpStoredMessage {
   isStreaming?: boolean
-  stopReason?: string
 }
 
-const persistedAcpUiState: {
-  messages: StudioMessage[]
-  planEntries: AcpPlanEntry[]
+function getWorkspaceCacheKey(workspaceRoot?: string): string {
+  const clean = (workspaceRoot || '').trim().replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase()
+  return clean || '__global__'
+}
+
+const persistedAcpUiStateByWorkspace = new Map<
+  string,
+  {
+    threadId: string
+    threadCreatedAt: number
+    messages: StudioMessage[]
+    planEntries: AcpPlanEntry[]
+  }
+>()
+
+const persistedAcpSessionState: {
   slashCommands: AcpSlashCommand[]
   pendingPermissions: AcpPermissionRequest[]
 } = {
-  messages: [],
-  planEntries: [],
   slashCommands: [],
   pendingPermissions: [],
 }
@@ -280,29 +293,60 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
   const [workspaceRules, setWorkspaceRules] = useState<{ fileName: string; content: string } | null>(null)
   const rulesInjectedRef = useRef(false)
 
-  // Chat & Agent State (persisted across dock tab switches via module store)
-  const [messages, setMessages] = useState<StudioMessage[]>(() => persistedAcpUiState.messages)
+  // Chat & Agent State (isolated per workspace & backed by ~/.indoctrinated/workspaces/)
+  const initialCache = persistedAcpUiStateByWorkspace.get(getWorkspaceCacheKey(workspaceRoot))
+  const [activeThreadId, setActiveThreadId] = useState<string>(
+    () => initialCache?.threadId || `acp-thread-${Date.now()}`
+  )
+  const activeThreadIdRef = useRef(activeThreadId)
+  activeThreadIdRef.current = activeThreadId
+  const threadCreatedAtRef = useRef<number>(initialCache?.threadCreatedAt || Date.now())
+  const threadArchivedRef = useRef<boolean>(false)
+
+  const [messages, setMessages] = useState<StudioMessage[]>(() => initialCache?.messages || [])
   const [inputPrompt, setInputPrompt] = useState('')
   const [isStreaming, setIsStreaming] = useState(false)
   const [attachMode, setAttachMode] = useState<'none' | 'file' | 'selection'>('none')
-  const [planEntries, setPlanEntries] = useState<AcpPlanEntry[]>(() => persistedAcpUiState.planEntries)
+  const [planEntries, setPlanEntries] = useState<AcpPlanEntry[]>(() => initialCache?.planEntries || [])
   const [planExpanded, setPlanExpanded] = useState(true)
-  const [slashCommands, setSlashCommands] = useState<AcpSlashCommand[]>(() => persistedAcpUiState.slashCommands)
+  const [slashCommands, setSlashCommands] = useState<AcpSlashCommand[]>(
+    () => persistedAcpSessionState.slashCommands
+  )
   const [slashSelectedIdx, setSlashSelectedIdx] = useState(0)
-  const [pendingPermissions, setPendingPermissions] = useState<AcpPermissionRequest[]>(() => persistedAcpUiState.pendingPermissions)
+  const [pendingPermissions, setPendingPermissions] = useState<AcpPermissionRequest[]>(
+    () => persistedAcpSessionState.pendingPermissions
+  )
   const [expandedDiffKeys, setExpandedDiffKeys] = useState<Record<string, boolean>>({})
+  const [attachProblems, setAttachProblems] = useState(false)
+  const [historyThreads, setHistoryThreads] = useState<AcpWorkspaceThreadSummary[]>([])
+  const [historyQuery, setHistoryQuery] = useState('')
+  const [showHistoryDrawer, setShowHistoryDrawer] = useState(false)
+  const [carryOverContext, setCarryOverContext] = useState<boolean>(() =>
+    antigravityAcpService.getCarryOverContextEnabled()
+  )
+  const contextInjectedRef = useRef(false)
+  const workspaceRootRef = useRef(workspaceRoot)
+  workspaceRootRef.current = workspaceRoot
+  const messagesRef = useRef<StudioMessage[]>(messages)
+  messagesRef.current = messages
+  const planEntriesRef = useRef<AcpPlanEntry[]>(planEntries)
+  planEntriesRef.current = planEntries
+  const statusRef = useRef<AcpStatusInfo>(status)
+  statusRef.current = status
 
   useEffect(() => {
-    persistedAcpUiState.messages = messages
-  }, [messages])
+    persistedAcpUiStateByWorkspace.set(getWorkspaceCacheKey(workspaceRoot), {
+      threadId: activeThreadId,
+      threadCreatedAt: threadCreatedAtRef.current,
+      messages,
+      planEntries,
+    })
+  }, [workspaceRoot, activeThreadId, messages, planEntries])
   useEffect(() => {
-    persistedAcpUiState.planEntries = planEntries
-  }, [planEntries])
-  useEffect(() => {
-    persistedAcpUiState.slashCommands = slashCommands
+    persistedAcpSessionState.slashCommands = slashCommands
   }, [slashCommands])
   useEffect(() => {
-    persistedAcpUiState.pendingPermissions = pendingPermissions
+    persistedAcpSessionState.pendingPermissions = pendingPermissions
   }, [pendingPermissions])
 
   // Checkpoints / Rollback State
@@ -335,6 +379,126 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
   const isElectronApp = antigravityAcpService.isElectronAvailable()
   const isConnected = status.state === 'ready' && Boolean(status.sessionId)
   const isBusyConnecting = status.state === 'connecting' || status.state === 'detecting'
+
+  const buildThreadSnapshot = useCallback(
+    (
+      targetWorkspace: string | undefined,
+      threadId: string,
+      msgs: StudioMessage[],
+      plans: AcpPlanEntry[],
+      archived = false
+    ): AcpWorkspaceThread => {
+      const storedMsgs: AcpStoredMessage[] = msgs.map(({ isStreaming: _streaming, ...rest }) => rest)
+      const firstUser = storedMsgs.find((m) => m.role === 'user' && m.content?.trim())
+      const title = firstUser
+        ? firstUser.content.trim().replace(/\s+/g, ' ').slice(0, 68)
+        : 'New Conversation'
+      return {
+        id: threadId,
+        workspacePath: (targetWorkspace || '').trim(),
+        title,
+        createdAt: threadCreatedAtRef.current,
+        updatedAt: Date.now(),
+        archived,
+        messageCount: storedMsgs.length,
+        filesWrittenCount: storedMsgs.reduce((n, m) => n + (m.activity?.filesWritten?.length || 0), 0),
+        filesReadCount: storedMsgs.reduce((n, m) => n + (m.activity?.filesRead?.length || 0), 0),
+        commandsCount: storedMsgs.reduce((n, m) => n + (m.activity?.commandsRun?.length || 0), 0),
+        preview: (storedMsgs[storedMsgs.length - 1]?.content || '').trim().replace(/\s+/g, ' ').slice(0, 140),
+        acpSessionId: statusRef.current.sessionId ?? null,
+        messages: storedMsgs,
+        planEntries: plans,
+        approvalMode: approvalModeRef.current,
+        currentModeId: statusRef.current.currentModeId,
+        currentModelId: statusRef.current.currentModelId,
+      }
+    },
+    []
+  )
+
+  const persistCurrentThread = useCallback(
+    async (targetWorkspace?: string, archived = threadArchivedRef.current) => {
+      const ws = targetWorkspace !== undefined ? targetWorkspace : workspaceRootRef.current
+      const msgs = messagesRef.current
+      if (msgs.length === 0) return
+      const snapshot = buildThreadSnapshot(
+        ws,
+        activeThreadIdRef.current,
+        msgs,
+        planEntriesRef.current,
+        archived
+      )
+      const nextList = await antigravityAcpService.saveHistoryThread(ws, snapshot)
+      setHistoryThreads(nextList)
+    },
+    [buildThreadSnapshot]
+  )
+
+  // Hydrate workspace-isolated conversation history whenever opening or switching workspaces
+  useEffect(() => {
+    let mounted = true
+    const wsKey = getWorkspaceCacheKey(workspaceRoot)
+    const cached = persistedAcpUiStateByWorkspace.get(wsKey)
+    activeAssistantIdRef.current = null
+    rulesInjectedRef.current = false
+    contextInjectedRef.current = false
+    setPendingPermissions([])
+    setIsStreaming(false)
+
+    if (cached) {
+      setActiveThreadId(cached.threadId)
+      threadCreatedAtRef.current = cached.threadCreatedAt
+      setMessages(cached.messages)
+      setPlanEntries(cached.planEntries)
+    } else {
+      const freshId = `acp-thread-${Date.now()}`
+      setActiveThreadId(freshId)
+      threadCreatedAtRef.current = Date.now()
+      threadArchivedRef.current = false
+      setMessages([])
+      setPlanEntries([])
+    }
+
+    antigravityAcpService
+      .listHistory(workspaceRoot)
+      .then(async (res) => {
+        if (!mounted) return
+        setHistoryThreads(res.threads)
+
+        // Only auto-open latest saved chat when freshly opening/switching into this workspace
+        if (cached) return
+
+        // Automatically open the latest chat from this workspace's history
+        const targetSummary =
+          res.threads.find((t) => !t.archived && t.messageCount > 0) ||
+          res.threads.find((t) => t.messageCount > 0)
+
+        if (!targetSummary) return
+        const full = await antigravityAcpService.getHistoryThread(workspaceRoot, targetSummary.id)
+        if (!mounted || !full || !Array.isArray(full.messages) || full.messages.length === 0) return
+
+        setActiveThreadId(full.id)
+        activeThreadIdRef.current = full.id
+        threadCreatedAtRef.current = full.createdAt || Date.now()
+        threadArchivedRef.current = Boolean(full.archived)
+        setMessages(full.messages.map((m) => ({ ...m, isStreaming: false })))
+        setPlanEntries(Array.isArray(full.planEntries) ? full.planEntries : [])
+      })
+      .catch(() => {})
+
+    return () => {
+      mounted = false
+    }
+  }, [workspaceRoot])
+
+  // Auto-save workspace conversation history on message / plan updates (debounced)
+  useEffect(() => {
+    if (messages.length === 0) return
+    const timer = setTimeout(() => {
+      void persistCurrentThread(workspaceRoot, threadArchivedRef.current)
+    }, isStreaming ? 1200 : 250)
+    return () => clearTimeout(timer)
+  }, [messages, planEntries, isStreaming, workspaceRoot, persistCurrentThread])
 
   // Discover workspace rules (.indoctrinatedrules, AGENTS.md, etc.)
   useEffect(() => {
@@ -717,11 +881,26 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
 
   const handleNewSession = useCallback(async () => {
     setActionError(null)
+    if (messagesRef.current.length > 0) {
+      await persistCurrentThread(workspaceRoot, true)
+    }
+    const archiveRes = await antigravityAcpService.archiveActiveAndNewHistory(
+      workspaceRoot,
+      activeThreadIdRef.current
+    )
+    setHistoryThreads(archiveRes.threads)
+    setActiveThreadId(archiveRes.activeThreadId)
+    activeThreadIdRef.current = archiveRes.activeThreadId
+    threadCreatedAtRef.current = Date.now()
+    threadArchivedRef.current = false
+
     setPlanEntries([])
     setPendingPermissions([])
     setMessages([])
+    setShowHistoryDrawer(false)
     activeAssistantIdRef.current = null
     rulesInjectedRef.current = false
+    contextInjectedRef.current = false
     setIsStreaming(false)
     if (isConnected) {
       try {
@@ -730,7 +909,117 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
         setActionError(err?.message || 'Failed to start a new ACP session.')
       }
     }
-  }, [isConnected, workspaceRoot])
+  }, [isConnected, workspaceRoot, persistCurrentThread])
+
+  const handleOpenHistoryThread = useCallback(
+    async (summary: AcpWorkspaceThreadSummary) => {
+      if (isStreaming) return
+      setActionError(null)
+      if (messagesRef.current.length > 0 && activeThreadIdRef.current !== summary.id) {
+        await persistCurrentThread(workspaceRoot, true)
+      }
+      const loaded = await antigravityAcpService.getHistoryThread(workspaceRoot, summary.id)
+      if (!loaded) {
+        setActionError('Could not load saved workspace conversation.')
+        return
+      }
+      const reactivated: AcpWorkspaceThread = {
+        ...loaded,
+        archived: false,
+        updatedAt: loaded.updatedAt || Date.now(),
+      }
+      const nextList = await antigravityAcpService.saveHistoryThread(workspaceRoot, reactivated)
+      setHistoryThreads(nextList)
+      setActiveThreadId(reactivated.id)
+      activeThreadIdRef.current = reactivated.id
+      threadCreatedAtRef.current = reactivated.createdAt || Date.now()
+      threadArchivedRef.current = false
+      setMessages((reactivated.messages || []).map((m) => ({ ...m, isStreaming: false })))
+      setPlanEntries(Array.isArray(reactivated.planEntries) ? reactivated.planEntries : [])
+      setPendingPermissions([])
+      contextInjectedRef.current = false
+      setShowHistoryDrawer(false)
+
+      if (isConnected && reactivated.acpSessionId && statusRef.current.supportsLoadSession) {
+        try {
+          await antigravityAcpService.loadSession(reactivated.acpSessionId, workspaceRoot)
+        } catch {
+          // Safe fallback: session preamble will carry context if server session expired
+        }
+      }
+    },
+    [isStreaming, workspaceRoot, persistCurrentThread, isConnected]
+  )
+
+  const handleDeleteHistoryThread = useCallback(
+    async (threadId: string) => {
+      const next = await antigravityAcpService.deleteHistoryThread(workspaceRoot, threadId)
+      setHistoryThreads(next)
+      if (activeThreadIdRef.current === threadId) {
+        const freshId = `acp-thread-${Date.now()}`
+        setActiveThreadId(freshId)
+        activeThreadIdRef.current = freshId
+        threadCreatedAtRef.current = Date.now()
+        threadArchivedRef.current = false
+        setMessages([])
+        setPlanEntries([])
+      }
+    },
+    [workspaceRoot]
+  )
+
+  const handleClearArchivedHistory = useCallback(async () => {
+    const res = await antigravityAcpService.clearArchivedHistory(workspaceRoot)
+    setHistoryThreads(res.threads)
+  }, [workspaceRoot])
+
+  const handleToggleCarryOverContext = useCallback(() => {
+    setCarryOverContext((prev) => {
+      const next = !prev
+      antigravityAcpService.setCarryOverContextEnabled(next)
+      return next
+    })
+  }, [])
+
+  const handleExportConversation = useCallback(() => {
+    if (messagesRef.current.length === 0) return
+    const wsLabel = getBaseName(workspaceRoot) || 'workspace'
+    const lines: string[] = [
+      `# Antigravity ACP Conversation (${wsLabel})`,
+      `Exported: ${new Date().toISOString()}`,
+      '',
+    ]
+    for (const m of messagesRef.current) {
+      lines.push(`## ${m.role === 'user' ? 'User' : 'Antigravity'} (${new Date(m.timestamp).toLocaleTimeString()})`)
+      if (m.attachedContextLabel) {
+        lines.push(`> Context: ${m.attachedContextLabel}`)
+      }
+      if (m.thought) {
+        lines.push(`<details><summary>Agent Reasoning</summary>\n\n${m.thought}\n\n</details>`)
+      }
+      lines.push(m.content || '')
+      if (m.activity) {
+        const fw = m.activity.filesWritten || []
+        const fr = m.activity.filesRead || []
+        const cmd = m.activity.commandsRun || []
+        if (fw.length + fr.length + cmd.length > 0) {
+          lines.push('')
+          lines.push('**Run Summary:**')
+          fw.forEach((f) => lines.push(`- Written: \`${f.path}\` (+${f.addedLines || 0}/-${f.removedLines || 0})`))
+          fr.forEach((f) => lines.push(`- Inspected: \`${f.path}\` (x${f.count})`))
+          cmd.forEach((c) => lines.push(`- Command: \`${c.command}\`${typeof c.exitCode === 'number' ? ` (exit ${c.exitCode})` : ''}`))
+        }
+      }
+      lines.push('')
+    }
+    const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `${wsLabel}-antigravity-${new Date().toISOString().slice(0, 10)}.md`
+    a.click()
+    URL.revokeObjectURL(url)
+  }, [workspaceRoot])
 
   const handleChangeApprovalMode = useCallback(async (nextMode: AcpApprovalMode) => {
     setApprovalMode(nextMode)
@@ -805,17 +1094,74 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
       fullPrompt = `[Project Guidelines from ${workspaceRules.fileName}]:\n${workspaceRules.content.slice(0, 4000)}\n\n${fullPrompt}`
     }
 
+    // Carry over workspace-specific conversation context into a newly spawned ACP session
+    if (!contextInjectedRef.current && carryOverContext) {
+      contextInjectedRef.current = true
+      try {
+        const archivedCandidates = historyThreads
+          .filter((t) => t.id !== activeThreadIdRef.current && t.archived && t.messageCount > 0)
+          .slice(0, 3)
+        const archivedFull = (
+          await Promise.all(
+            archivedCandidates.map((t) => antigravityAcpService.getHistoryThread(workspaceRoot, t.id))
+          )
+        ).filter((t): t is AcpWorkspaceThread => Boolean(t))
+
+        const currentThreadForContext =
+          messagesRef.current.length > 0
+            ? buildThreadSnapshot(
+                workspaceRoot,
+                activeThreadIdRef.current,
+                messagesRef.current,
+                planEntriesRef.current,
+                false
+              )
+            : null
+
+        const historyPreamble = buildWorkspaceHistoryContextPreamble(
+          currentThreadForContext,
+          archivedFull
+        )
+        if (historyPreamble) {
+          fullPrompt = `${historyPreamble}\n\n[Current User Request]\n${fullPrompt}`
+        }
+      } catch {
+        // Non-blocking: proceed cleanly even if history digest fails
+      }
+    }
+
+    threadArchivedRef.current = false
+
     if (overridePrompt === undefined) {
+      const contextLabels: string[] = []
       if (attachMode === 'selection' && currentSelection?.text) {
-        attachedContextLabel = `${getBaseName(activeFileName)} (L${currentSelection.startLine}-${currentSelection.endLine})`
+        contextLabels.push(`${getBaseName(activeFileName)} (L${currentSelection.startLine}-${currentSelection.endLine})`)
         fullPrompt = `${fullPrompt}\n\nSelected code from \`${activeFileName || 'active file'}\` (lines ${currentSelection.startLine}-${currentSelection.endLine}):\n\`\`\`\n${currentSelection.text}\n\`\`\``
       } else if (attachMode === 'file' && activeFileContent) {
-        attachedContextLabel = getBaseName(activeFileName) || 'Active File'
+        contextLabels.push(getBaseName(activeFileName) || 'Active File')
         const optimized =
           activeFileContent.length > 24000
             ? AiTokenizer.optimizeContextSnippet(activeFileContent, 12000).content
             : activeFileContent
         fullPrompt = `${fullPrompt}\n\nActive file \`${activeFileName || 'untitled'}\`:\n\`\`\`\n${optimized}\n\`\`\``
+      }
+      if (attachProblems) {
+        const groups = DiagnosticsService.getInstance().getAllGroups()
+        const diagLines: string[] = []
+        let errCount = 0
+        let warnCount = 0
+        for (const g of groups) {
+          errCount += g.errorCount
+          warnCount += g.warningCount
+          for (const item of g.items.slice(0, 20)) {
+            diagLines.push(`[${item.severity.toUpperCase()}] ${g.fileName}:${item.startLineNumber}:${item.startColumn} - ${item.message}`)
+          }
+        }
+        contextLabels.push(`Problems (${errCount}E/${warnCount}W)`)
+        fullPrompt = `${fullPrompt}\n\n[Workspace Diagnostics]\n${diagLines.slice(0, 40).join('\n') || 'No active errors or warnings.'}`
+      }
+      if (contextLabels.length > 0) {
+        attachedContextLabel = contextLabels.join(' · ')
       }
     }
 
@@ -844,6 +1190,7 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
     if (overridePrompt === undefined) {
       setInputPrompt('')
       setAttachMode('none')
+      setAttachProblems(false)
     }
     setIsStreaming(true)
 
@@ -899,7 +1246,8 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
     setTimeout(() => setCopiedId(null), 1800)
   }
 
-  const toggleDrawer = (which: 'settings' | 'logs' | 'checkpoints') => {
+  const toggleDrawer = (which: 'history' | 'settings' | 'logs' | 'checkpoints') => {
+    setShowHistoryDrawer((v) => (which === 'history' ? !v : false))
     setShowSettingsDrawer((v) => (which === 'settings' ? !v : false))
     setShowLogsDrawer((v) => (which === 'logs' ? !v : false))
     setShowCheckpointsDrawer((v) => (which === 'checkpoints' ? !v : false))
@@ -1128,9 +1476,28 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
             <button
               className="ag-icon-btn glass-interactive"
               onClick={handleNewSession}
-              title="New ACP Session"
+              title="New Chat (archives current conversation)"
             >
               <Plus size={14} />
+            </button>
+          )}
+          <button
+            className={`ag-icon-btn ag-history-btn glass-interactive ${showHistoryDrawer ? 'active' : ''}`}
+            onClick={() => toggleDrawer('history')}
+            title={`Workspace Chat History (${historyThreads.length})`}
+          >
+            <History size={13} />
+            {historyThreads.length > 0 && (
+              <span className="ag-history-count">{historyThreads.length}</span>
+            )}
+          </button>
+          {messages.length > 0 && (
+            <button
+              className="ag-icon-btn glass-interactive"
+              onClick={handleExportConversation}
+              title="Export Conversation as Markdown (.md)"
+            >
+              <Download size={13} />
             </button>
           )}
           {checkpoints.length > 0 && (
@@ -1139,7 +1506,7 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
               onClick={() => toggleDrawer('checkpoints')}
               title={`File Checkpoints & 1-Click Rollback (${checkpoints.length})`}
             >
-              <History size={13} />
+              <RotateCcw size={13} />
             </button>
           )}
           <button
@@ -1237,6 +1604,141 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
           )}
         </div>
       )}
+
+      {/* Slide-Down Workspace Conversation History Drawer */}
+      {showHistoryDrawer && (() => {
+        const archivedCount = historyThreads.filter((t) => t.archived).length
+        return (
+          <div className="ag-drawer ag-history-drawer glass-card">
+            <div className="ag-drawer-header">
+              <div className="ag-history-title-group">
+                <span className="ag-drawer-title">
+                  Workspace History ({historyThreads.length})
+                </span>
+                <span className="ag-history-ws-pill" title={workspaceRoot || 'Global Workspace'}>
+                  {getBaseName(workspaceRoot) || 'Global'}
+                </span>
+              </div>
+              <div className="ag-history-header-actions">
+                <button
+                  type="button"
+                  className={`ag-code-btn glass-interactive ${carryOverContext ? 'active' : ''}`}
+                  onClick={handleToggleCarryOverContext}
+                  title="Inject recent workspace history context into new ACP sessions"
+                >
+                  <Sparkles size={10} />
+                  <span>Context: {carryOverContext ? 'On' : 'Off'}</span>
+                </button>
+                {archivedCount > 0 && (
+                  <button
+                    type="button"
+                    className="ag-code-btn ag-clear-archived-btn glass-interactive"
+                    onClick={() => void handleClearArchivedHistory()}
+                    title={`Delete all ${archivedCount} archived conversations for this workspace`}
+                  >
+                    <Trash2 size={10} />
+                    <span>Clear Archived ({archivedCount})</span>
+                  </button>
+                )}
+                <button
+                  className="ag-code-btn glass-interactive"
+                  onClick={() => setShowHistoryDrawer(false)}
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            </div>
+            <div className="ag-history-search-row">
+              <FolderSearch size={11} className="ag-history-search-icon" />
+              <input
+                type="text"
+                className="ag-history-search-input"
+                value={historyQuery}
+                onChange={(e) => setHistoryQuery(e.target.value)}
+                placeholder="Filter workspace conversations…"
+              />
+              {historyQuery && (
+                <button
+                  type="button"
+                  className="ag-history-search-clear"
+                  onClick={() => setHistoryQuery('')}
+                >
+                  <X size={10} />
+                </button>
+              )}
+            </div>
+            <div className="ag-history-list custom-scrollbar">
+              {(() => {
+                const q = historyQuery.trim().toLowerCase()
+                const filtered = q
+                  ? historyThreads.filter(
+                      (t) =>
+                        t.title.toLowerCase().includes(q) ||
+                        (t.preview || '').toLowerCase().includes(q)
+                    )
+                  : historyThreads
+                if (filtered.length === 0) {
+                  return (
+                    <div className="ag-history-empty">
+                      {q ? (
+                        <>No matching conversations for &ldquo;{historyQuery}&rdquo;.</>
+                      ) : (
+                        <>
+                          No saved Antigravity conversations yet for{' '}
+                          <code>{getBaseName(workspaceRoot) || 'this workspace'}</code>.
+                        </>
+                      )}
+                    </div>
+                  )
+                }
+                return filtered.map((t) => {
+                  const isActive = t.id === activeThreadId
+                  return (
+                    <div
+                      key={t.id}
+                      className={`ag-history-row ${isActive ? 'current' : ''} ${t.archived ? 'archived' : ''}`}
+                    >
+                      <button
+                        type="button"
+                        className="ag-history-row-main"
+                        onClick={() => void handleOpenHistoryThread(t)}
+                        title="Open this conversation"
+                      >
+                        <div className="ag-history-row-top">
+                          <MessageSquare size={11} className="ag-history-icon" />
+                          <span className="ag-history-row-title">{t.title}</span>
+                          {isActive && !t.archived ? (
+                            <span className="ag-history-badge active">Active</span>
+                          ) : t.archived ? (
+                            <span className="ag-history-badge archived">
+                              <Archive size={9} />
+                              Archived
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="ag-history-row-meta">
+                          <span>{t.messageCount} msgs</span>
+                          {t.filesWrittenCount > 0 && <span>{t.filesWrittenCount} written</span>}
+                          {t.commandsCount > 0 && <span>{t.commandsCount} cmds</span>}
+                          <span>{new Date(t.updatedAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        className="ag-history-del-btn glass-interactive"
+                        onClick={() => void handleDeleteHistoryThread(t.id)}
+                        title="Delete conversation"
+                      >
+                        <Trash2 size={11} />
+                      </button>
+                    </div>
+                  )
+                })
+              })()}
+            </div>
+          </div>
+        )
+      })()}
 
       {/* Slide-Down Checkpoints / Rollback Drawer */}
       {showCheckpointsDrawer && (
@@ -1885,6 +2387,23 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
 
                     {renderMarkdownContent(msg)}
 
+                    {!isUser && !msg.isStreaming && msg.content && (
+                      <div className="ag-msg-actions-bar">
+                        <button
+                          type="button"
+                          className="ag-code-btn glass-interactive"
+                          onClick={() => handleCopy(msg.content, `${msg.id}-full`)}
+                          title="Copy full response"
+                        >
+                          {copiedId === `${msg.id}-full` ? <Check size={10} /> : <Copy size={10} />}
+                          <span>{copiedId === `${msg.id}-full` ? 'Copied' : 'Copy'}</span>
+                        </button>
+                        {msg.stopReason && (
+                          <span className="ag-stop-reason-pill">{msg.stopReason}</span>
+                        )}
+                      </div>
+                    )}
+
                     {/* End-of-Run Telemetry Summary Dropdown (when finished) */}
                     {!isUser && !msg.isStreaming && (() => {
                       const act = msg.activity
@@ -2181,6 +2700,15 @@ export const AntigravityStudioView: React.FC<AntigravityStudioViewProps> = ({
                   </span>
                 </button>
               )}
+              <button
+                type="button"
+                className={`ag-attach-pill glass-interactive ${attachProblems ? 'active' : ''}`}
+                onClick={() => setAttachProblems((v) => !v)}
+                title="Attach workspace diagnostics (errors & warnings)"
+              >
+                <AlertTriangle size={11} />
+                <span>Problems</span>
+              </button>
             </div>
 
             <div className="ag-composer-box">

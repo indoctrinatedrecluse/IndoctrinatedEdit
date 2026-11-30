@@ -1,5 +1,7 @@
 import { spawn, execFile, ChildProcess } from 'node:child_process'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import readline from 'node:readline'
 import type { IpcMain, BrowserWindow } from 'electron'
@@ -20,6 +22,8 @@ import {
   AcpStatusInfo,
   AcpStreamEvent,
   AcpToolCallUpdate,
+  AcpWorkspaceThread,
+  AcpWorkspaceThreadSummary,
 } from '../packages/sdk/types'
 
 const ANTIGRAVITY_INSTALL_URL = 'https://antigravity.google/docs/cli/reference'
@@ -683,9 +687,9 @@ export class AntigravityAcpClient {
           version: (() => {
             try {
               // eslint-disable-next-line @typescript-eslint/no-var-requires
-              return require('electron')?.app?.getVersion?.() || '6.3.2'
+              return require('electron')?.app?.getVersion?.() || '6.3.3'
             } catch {
-              return '6.3.2'
+              return '6.3.3'
             }
           })(),
         },
@@ -706,6 +710,7 @@ export class AntigravityAcpClient {
         protocolVersion: initResult?.protocolVersion ?? 1,
         agentInfo: initResult?.agentInfo,
         authMethods,
+        supportsLoadSession: Boolean(initResult?.agentCapabilities?.loadSession),
       })
       this.appendLog(
         `ACP initialized (protocol v${initResult?.protocolVersion ?? 1}, agent: ${initResult?.agentInfo?.name || command})`
@@ -824,6 +829,62 @@ export class AntigravityAcpClient {
     })
     this.appendLog(`ACP session created: ${sessionId}`)
     return sessionId
+  }
+
+  /**
+   * Attempts to resume a previous ACP session via `session/load` when supported
+   * by agent capabilities; transparently falls back to `session/new` if unsupported
+   * or expired.
+   */
+  public async loadSession(
+    sessionId: string,
+    cwd?: string,
+    mcpServers?: AcpMcpServerSpec[]
+  ): Promise<{ loaded: boolean; sessionId: string }> {
+    if (!this.proc) {
+      throw new Error('ACP server is not connected.')
+    }
+    const targetCwd = cwd && fs.existsSync(cwd) ? cwd : this.currentCwd
+    this.currentCwd = targetCwd
+    if (Array.isArray(mcpServers)) {
+      this.currentMcpServers = mcpServers
+    }
+
+    if (this.status.supportsLoadSession && sessionId) {
+      try {
+        const res = await this.sendRpc('session/load', {
+          sessionId,
+          cwd: targetCwd,
+          mcpServers: this.currentMcpServers,
+        })
+        const modes: AcpModeOption[] = Array.isArray(res?.modes?.availableModes)
+          ? res.modes.availableModes
+          : this.status.modes || []
+        const models: AcpModelOption[] = Array.isArray(res?.models?.availableModels)
+          ? res.models.availableModels
+          : this.status.models || []
+
+        this.setStatus({
+          state: 'ready',
+          sessionId,
+          cwd: targetCwd,
+          modes,
+          currentModeId: res?.modes?.currentModeId || this.status.currentModeId,
+          models,
+          currentModelId: res?.models?.currentModelId || this.status.currentModelId,
+          lastError: undefined,
+        })
+        this.appendLog(`ACP session resumed via session/load: ${sessionId}`)
+        return { loaded: true, sessionId }
+      } catch (err: any) {
+        this.appendLog(
+          `ACP session/load unavailable or expired (${err?.message || 'error'}); falling back to session/new.`
+        )
+      }
+    }
+
+    const freshId = await this.createSession(targetCwd, mcpServers)
+    return { loaded: false, sessionId: freshId }
   }
 
   /**
@@ -1482,6 +1543,320 @@ export const antigravityAcpClient = new AntigravityAcpClient()
 /**
  * Registers Antigravity ACP IPC handlers in Electron main process.
  */
+export interface WorkspaceHistoryIdentity {
+  hash: string
+  canonicalPath: string
+  normalizedKey: string
+}
+
+interface AcpWorkspaceHistoryDiskIndex {
+  version: 1
+  workspaceHash: string
+  workspacePath: string
+  normalizedKey: string
+  activeThreadId?: string
+  threads: AcpWorkspaceThreadSummary[]
+}
+
+/**
+ * Computes a deterministic, OS-canonical workspace hash so opening the same folder
+ * always resolves the same history directory while isolating unrelated workspaces.
+ */
+export function resolveWorkspaceHistoryIdentity(workspaceRoot?: string): WorkspaceHistoryIdentity {
+  const trimmed = (workspaceRoot || '').trim()
+  if (!trimmed || trimmed === 'default') {
+    return { hash: 'global-default', canonicalPath: '', normalizedKey: '__global__' }
+  }
+  const resolved = path.resolve(trimmed)
+  const stripped =
+    resolved.length > 3 && !/^[a-zA-Z]:[\\/]$/.test(resolved)
+      ? resolved.replace(/[\\/]+$/, '')
+      : resolved
+  const normalizedKey =
+    process.platform === 'win32'
+      ? stripped.replace(/\\/g, '/').toLowerCase()
+      : stripped
+  const hash = crypto.createHash('sha256').update(normalizedKey).digest('hex').slice(0, 24)
+  return { hash, canonicalPath: stripped, normalizedKey }
+}
+
+function sanitizeThreadFileId(threadId: string): string {
+  const safe = String(threadId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96)
+  return safe || `acp_thread_${Date.now()}`
+}
+
+function deriveThreadSummary(
+  thread: AcpWorkspaceThread,
+  identity: WorkspaceHistoryIdentity
+): AcpWorkspaceThreadSummary {
+  const msgs = Array.isArray(thread.messages) ? thread.messages : []
+  const firstUser = msgs.find((m) => m.role === 'user' && m.content?.trim())
+  const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : undefined
+  const rawTitle = (thread.title || '').trim()
+  const autoTitle =
+    rawTitle && rawTitle !== 'New Conversation' && rawTitle !== 'Untitled'
+      ? rawTitle
+      : firstUser
+      ? firstUser.content.trim().replace(/\s+/g, ' ').slice(0, 68)
+      : 'New Conversation'
+
+  let filesWrittenCount = 0
+  let filesReadCount = 0
+  let commandsCount = 0
+  for (const m of msgs) {
+    if (m.activity) {
+      filesWrittenCount += m.activity.filesWritten?.length || 0
+      filesReadCount += m.activity.filesRead?.length || 0
+      commandsCount += m.activity.commandsRun?.length || 0
+    }
+  }
+
+  return {
+    id: sanitizeThreadFileId(thread.id),
+    workspacePath: identity.canonicalPath || thread.workspacePath || '',
+    title: autoTitle,
+    createdAt: thread.createdAt || Date.now(),
+    updatedAt: thread.updatedAt || Date.now(),
+    archived: Boolean(thread.archived),
+    messageCount: msgs.length,
+    filesWrittenCount: Math.max(filesWrittenCount, thread.filesWrittenCount || 0),
+    filesReadCount: Math.max(filesReadCount, thread.filesReadCount || 0),
+    commandsCount: Math.max(commandsCount, thread.commandsCount || 0),
+    preview: (lastMsg?.content || thread.preview || '').trim().replace(/\s+/g, ' ').slice(0, 140),
+    acpSessionId: thread.acpSessionId ?? null,
+  }
+}
+
+function atomicWriteJson(targetPath: string, data: unknown): void {
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true })
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8')
+  fs.renameSync(tmpPath, targetPath)
+}
+
+/**
+ * Isolated disk persistence manager for Antigravity ACP workspace conversations under
+ * `~/.indoctrinated/workspaces/<workspace-hash>/antigravity/`.
+ */
+export class AcpWorkspaceHistoryManager {
+  private readonly baseDir: string
+
+  constructor(baseDir?: string) {
+    this.baseDir = baseDir || path.join(os.homedir(), '.indoctrinated', 'workspaces')
+  }
+
+  private getWorkspaceDir(identity: WorkspaceHistoryIdentity): string {
+    return path.join(this.baseDir, identity.hash, 'antigravity')
+  }
+
+  private getIndexPath(identity: WorkspaceHistoryIdentity): string {
+    return path.join(this.getWorkspaceDir(identity), 'index.json')
+  }
+
+  private getThreadPath(identity: WorkspaceHistoryIdentity, threadId: string): string {
+    return path.join(this.getWorkspaceDir(identity), 'threads', `${sanitizeThreadFileId(threadId)}.json`)
+  }
+
+  private readIndex(identity: WorkspaceHistoryIdentity): AcpWorkspaceHistoryDiskIndex {
+    const idxPath = this.getIndexPath(identity)
+    try {
+      if (fs.existsSync(idxPath)) {
+        const parsed = JSON.parse(fs.readFileSync(idxPath, 'utf8')) as AcpWorkspaceHistoryDiskIndex
+        if (parsed && parsed.normalizedKey === identity.normalizedKey && Array.isArray(parsed.threads)) {
+          return {
+            version: 1,
+            workspaceHash: identity.hash,
+            workspacePath: identity.canonicalPath,
+            normalizedKey: identity.normalizedKey,
+            activeThreadId: parsed.activeThreadId,
+            threads: [...parsed.threads].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)),
+          }
+        }
+      }
+    } catch {
+      // Fall back to clean index on corrupt JSON
+    }
+    return {
+      version: 1,
+      workspaceHash: identity.hash,
+      workspacePath: identity.canonicalPath,
+      normalizedKey: identity.normalizedKey,
+      threads: [],
+    }
+  }
+
+  private writeIndex(identity: WorkspaceHistoryIdentity, idx: AcpWorkspaceHistoryDiskIndex): void {
+    idx.threads.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    atomicWriteJson(this.getIndexPath(identity), idx)
+  }
+
+  public list(workspaceRoot?: string): {
+    workspaceHash: string
+    workspacePath: string
+    activeThreadId?: string
+    threads: AcpWorkspaceThreadSummary[]
+  } {
+    const identity = resolveWorkspaceHistoryIdentity(workspaceRoot)
+    const idx = this.readIndex(identity)
+    return {
+      workspaceHash: identity.hash,
+      workspacePath: identity.canonicalPath,
+      activeThreadId: idx.activeThreadId,
+      threads: idx.threads,
+    }
+  }
+
+  public getThread(workspaceRoot: string | undefined, threadId: string): AcpWorkspaceThread | null {
+    const identity = resolveWorkspaceHistoryIdentity(workspaceRoot)
+    const filePath = this.getThreadPath(identity, threadId)
+    try {
+      if (!fs.existsSync(filePath)) return null
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as AcpWorkspaceThread
+      if (!parsed || typeof parsed.id !== 'string') return null
+      // Strict isolation guard: reject any thread file belonging to another workspace path
+      const ownerIdentity = resolveWorkspaceHistoryIdentity(parsed.workspacePath)
+      if (ownerIdentity.hash !== identity.hash) {
+        return null
+      }
+      return parsed
+    } catch {
+      return null
+    }
+  }
+
+  public saveThread(workspaceRoot: string | undefined, thread: AcpWorkspaceThread): AcpWorkspaceThreadSummary[] {
+    const identity = resolveWorkspaceHistoryIdentity(workspaceRoot)
+    const safeId = sanitizeThreadFileId(thread.id)
+    const idx = this.readIndex(identity)
+
+    const normalizedThread: AcpWorkspaceThread = {
+      ...thread,
+      ...deriveThreadSummary({ ...thread, id: safeId }, identity),
+      id: safeId,
+      workspacePath: identity.canonicalPath,
+      messages: Array.isArray(thread.messages) ? thread.messages : [],
+    }
+
+    // Maintain single active (non-archived) thread invariant
+    if (!normalizedThread.archived) {
+      idx.activeThreadId = safeId
+      for (const existing of idx.threads) {
+        if (existing.id !== safeId && !existing.archived) {
+          existing.archived = true
+          const oldFull = this.getThread(workspaceRoot, existing.id)
+          if (oldFull) {
+            atomicWriteJson(this.getThreadPath(identity, existing.id), { ...oldFull, archived: true })
+          }
+        }
+      }
+    }
+
+    atomicWriteJson(this.getThreadPath(identity, safeId), normalizedThread)
+
+    const summary = deriveThreadSummary(normalizedThread, identity)
+    const existingIdx = idx.threads.findIndex((t) => t.id === safeId)
+    if (existingIdx >= 0) {
+      idx.threads[existingIdx] = summary
+    } else {
+      idx.threads.unshift(summary)
+    }
+
+    this.writeIndex(identity, idx)
+    return idx.threads
+  }
+
+  /**
+   * Archives any currently active non-empty threads in the workspace and allocates
+   * a fresh active thread ID ready for a new chat.
+   */
+  public archiveActiveAndNew(
+    workspaceRoot: string | undefined,
+    activeThreadId?: string
+  ): { activeThreadId: string; threads: AcpWorkspaceThreadSummary[] } {
+    const identity = resolveWorkspaceHistoryIdentity(workspaceRoot)
+    const idx = this.readIndex(identity)
+
+    const keptThreads: AcpWorkspaceThreadSummary[] = []
+    for (const summary of idx.threads) {
+      const shouldArchive = !summary.archived || summary.id === activeThreadId
+      if (shouldArchive && summary.messageCount === 0) {
+        // Drop empty unused drafts instead of polluting archived history
+        try {
+          fs.rmSync(this.getThreadPath(identity, summary.id), { force: true })
+        } catch {
+          // ignore
+        }
+        continue
+      }
+      if (shouldArchive && !summary.archived) {
+        const updatedSummary = { ...summary, archived: true }
+        const full = this.getThread(workspaceRoot, summary.id)
+        if (full) {
+          atomicWriteJson(this.getThreadPath(identity, summary.id), { ...full, archived: true })
+        }
+        keptThreads.push(updatedSummary)
+      } else {
+        keptThreads.push(summary)
+      }
+    }
+
+    const nextActiveId = `acp-thread-${Date.now()}`
+    idx.threads = keptThreads
+    idx.activeThreadId = nextActiveId
+    this.writeIndex(identity, idx)
+    return { activeThreadId: nextActiveId, threads: idx.threads }
+  }
+
+  public deleteThread(workspaceRoot: string | undefined, threadId: string): AcpWorkspaceThreadSummary[] {
+    const identity = resolveWorkspaceHistoryIdentity(workspaceRoot)
+    const safeId = sanitizeThreadFileId(threadId)
+    const idx = this.readIndex(identity)
+
+    idx.threads = idx.threads.filter((t) => t.id !== safeId)
+    if (idx.activeThreadId === safeId) {
+      idx.activeThreadId = idx.threads.find((t) => !t.archived)?.id
+    }
+
+    try {
+      fs.rmSync(this.getThreadPath(identity, safeId), { force: true })
+    } catch {
+      // ignore
+    }
+
+    this.writeIndex(identity, idx)
+    return idx.threads
+  }
+
+  public clearArchived(workspaceRoot: string | undefined): {
+    removedCount: number
+    threads: AcpWorkspaceThreadSummary[]
+  } {
+    const identity = resolveWorkspaceHistoryIdentity(workspaceRoot)
+    const idx = this.readIndex(identity)
+    let removedCount = 0
+    const remaining: AcpWorkspaceThreadSummary[] = []
+
+    for (const summary of idx.threads) {
+      if (summary.archived) {
+        removedCount++
+        try {
+          fs.rmSync(this.getThreadPath(identity, summary.id), { force: true })
+        } catch {
+          // ignore
+        }
+      } else {
+        remaining.push(summary)
+      }
+    }
+
+    idx.threads = remaining
+    this.writeIndex(identity, idx)
+    return { removedCount, threads: idx.threads }
+  }
+}
+
+export const acpWorkspaceHistoryManager = new AcpWorkspaceHistoryManager()
+
 export function setupAntigravityAcpIPC(
   ipcMain: IpcMain,
   getMainWindow: () => BrowserWindow | null
@@ -1543,6 +1918,13 @@ export function setupAntigravityAcpIPC(
     return await antigravityAcpClient.createSession(cwd, mcpServers)
   })
 
+  ipcMain.handle(
+    'antigravity:loadSession',
+    async (_, sessionId: string, cwd?: string, mcpServers?: AcpMcpServerSpec[]) => {
+      return await antigravityAcpClient.loadSession(sessionId, cwd, mcpServers)
+    }
+  )
+
   ipcMain.handle('antigravity:sendPrompt', async (_, text: string) => {
     return await antigravityAcpClient.sendPrompt(text)
   })
@@ -1585,5 +1967,41 @@ export function setupAntigravityAcpIPC(
       return true
     }
     return false
+  })
+
+  ipcMain.handle('antigravity:historyList', async (_, workspaceRoot?: string) => {
+    return acpWorkspaceHistoryManager.list(workspaceRoot)
+  })
+
+  ipcMain.handle(
+    'antigravity:historyGetThread',
+    async (_, workspaceRoot: string | undefined, threadId: string) => {
+      return acpWorkspaceHistoryManager.getThread(workspaceRoot, threadId)
+    }
+  )
+
+  ipcMain.handle(
+    'antigravity:historySaveThread',
+    async (_, workspaceRoot: string | undefined, thread: AcpWorkspaceThread) => {
+      return acpWorkspaceHistoryManager.saveThread(workspaceRoot, thread)
+    }
+  )
+
+  ipcMain.handle(
+    'antigravity:historyArchiveAndNew',
+    async (_, workspaceRoot: string | undefined, activeThreadId?: string) => {
+      return acpWorkspaceHistoryManager.archiveActiveAndNew(workspaceRoot, activeThreadId)
+    }
+  )
+
+  ipcMain.handle(
+    'antigravity:historyDeleteThread',
+    async (_, workspaceRoot: string | undefined, threadId: string) => {
+      return acpWorkspaceHistoryManager.deleteThread(workspaceRoot, threadId)
+    }
+  )
+
+  ipcMain.handle('antigravity:historyClearArchived', async (_, workspaceRoot?: string) => {
+    return acpWorkspaceHistoryManager.clearArchived(workspaceRoot)
   })
 }

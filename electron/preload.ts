@@ -14,6 +14,8 @@ import {
   AcpStatusInfo,
   AcpStreamEvent,
   AcpApprovalMode,
+  AcpWorkspaceThread,
+  AcpWorkspaceThreadSummary,
 } from '../packages/sdk/types'
 
 export interface FileOpenResult {
@@ -303,6 +305,7 @@ export interface ElectronAntigravityAPI {
   disconnect: () => Promise<boolean>
   authenticate: (methodId: string) => Promise<AcpStatusInfo>
   newSession: (cwd?: string, mcpServers?: AcpMcpServerSpec[]) => Promise<string>
+  loadSession: (sessionId: string, cwd?: string, mcpServers?: AcpMcpServerSpec[]) => Promise<{ loaded: boolean; sessionId: string }>
   sendPrompt: (text: string) => Promise<{ stopReason?: string }>
   cancelPrompt: () => Promise<boolean>
   setMode: (modeId: string) => Promise<boolean>
@@ -312,6 +315,22 @@ export interface ElectronAntigravityAPI {
   getStatus: () => Promise<AcpStatusInfo>
   getLogs: () => Promise<string[]>
   openExternalUrl: (url: string) => Promise<boolean>
+  historyList: (workspaceRoot?: string) => Promise<{
+    workspaceHash: string
+    workspacePath: string
+    activeThreadId?: string
+    threads: AcpWorkspaceThreadSummary[]
+  }>
+  historyGetThread: (workspaceRoot: string | undefined, threadId: string) => Promise<AcpWorkspaceThread | null>
+  historySaveThread: (workspaceRoot: string | undefined, thread: AcpWorkspaceThread) => Promise<AcpWorkspaceThreadSummary[]>
+  historyArchiveAndNew: (
+    workspaceRoot: string | undefined,
+    activeThreadId?: string
+  ) => Promise<{ activeThreadId: string; threads: AcpWorkspaceThreadSummary[] }>
+  historyDeleteThread: (workspaceRoot: string | undefined, threadId: string) => Promise<AcpWorkspaceThreadSummary[]>
+  historyClearArchived: (
+    workspaceRoot: string | undefined
+  ) => Promise<{ removedCount: number; threads: AcpWorkspaceThreadSummary[] }>
   onEvent: (callback: (event: AcpStreamEvent) => void) => () => void
 }
 
@@ -775,6 +794,8 @@ const api: ElectronAPI = {
     disconnect: () => ipcRenderer.invoke('antigravity:disconnect'),
     authenticate: (methodId) => ipcRenderer.invoke('antigravity:authenticate', methodId),
     newSession: (cwd, mcpServers) => ipcRenderer.invoke('antigravity:newSession', cwd, mcpServers),
+    loadSession: (sessionId, cwd, mcpServers) =>
+      ipcRenderer.invoke('antigravity:loadSession', sessionId, cwd, mcpServers),
     sendPrompt: (text) => ipcRenderer.invoke('antigravity:sendPrompt', text),
     cancelPrompt: () => ipcRenderer.invoke('antigravity:cancelPrompt'),
     setMode: (modeId) => ipcRenderer.invoke('antigravity:setMode', modeId),
@@ -785,6 +806,17 @@ const api: ElectronAPI = {
     getStatus: () => ipcRenderer.invoke('antigravity:getStatus'),
     getLogs: () => ipcRenderer.invoke('antigravity:getLogs'),
     openExternalUrl: (url) => ipcRenderer.invoke('antigravity:openExternalUrl', url),
+    historyList: (workspaceRoot) => ipcRenderer.invoke('antigravity:historyList', workspaceRoot),
+    historyGetThread: (workspaceRoot, threadId) =>
+      ipcRenderer.invoke('antigravity:historyGetThread', workspaceRoot, threadId),
+    historySaveThread: (workspaceRoot, thread) =>
+      ipcRenderer.invoke('antigravity:historySaveThread', workspaceRoot, thread),
+    historyArchiveAndNew: (workspaceRoot, activeThreadId) =>
+      ipcRenderer.invoke('antigravity:historyArchiveAndNew', workspaceRoot, activeThreadId),
+    historyDeleteThread: (workspaceRoot, threadId) =>
+      ipcRenderer.invoke('antigravity:historyDeleteThread', workspaceRoot, threadId),
+    historyClearArchived: (workspaceRoot) =>
+      ipcRenderer.invoke('antigravity:historyClearArchived', workspaceRoot),
     onEvent: (callback) => {
       const handler = (_: unknown, event: AcpStreamEvent) => callback(event)
       ipcRenderer.on('antigravity:acpEvent', handler)

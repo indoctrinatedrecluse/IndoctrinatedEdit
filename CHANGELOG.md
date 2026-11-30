@@ -5,6 +5,22 @@ All notable changes to **IndoctrinatedEdit** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [6.3.3] - 2026-11-30
+
+### 🫧 Hotfix Release: Workspace-Isolated Antigravity History, Responsive AI Toolbars & Unified Liquid Glass Agent Studios
+
+IndoctrinatedEdit **6.3.3** delivers workspace-isolated persistent conversation memory for Antigravity ACP, eliminates narrow-width toolbar overlaps, unifies iOS Liquid Glass bubble geometry across both AI panels, and rounds out both studios with cohesive agent workflows:
+
+#### 🗂️ Workspace-Isolated Antigravity History & Session Context Carry-Over
+- **Deterministic Per-Workspace Disk Storage (`electron/antigravity-acp-service.ts`, `electron/preload.ts`, `src/services/antigravityAcpService.ts`)**: Stores Antigravity ACP threads under `~/.indoctrinated/workspaces/<sha256-hash>/antigravity/` (`AcpWorkspaceHistoryManager`, canonicalized via `resolveWorkspaceHistoryIdentity`), keeping repos completely clean while guaranteeing zero cross-workspace leakage.
+- **Auto-Open, Auto-Archive & History Drawer (`AntigravityStudioView.tsx`)**: Automatically reopens the workspace's latest conversation on launch/switch, archives older active threads on `+` (New Chat), and provides a searchable **Workspace History** drawer with Active/Archived badges, **Clear Archived**, individual deletion, and a **Context: On/Off** carry-over toggle (`buildWorkspaceHistoryContextPreamble` + optional `session/load` resumption).
+
+#### 🫧 Unified Liquid Glass Bubbles & Full Studio Parity
+- **Responsive Non-Overlapping Toolbars (`AiChatPanel.css`, `AntigravityStudioView.css`)**: Replaced fixed-height non-wrapping headers and controls bars with responsive `flex-wrap: wrap` layouts so Model picker, `Turbo`/`Default`/`Ask`, and header actions expand cleanly onto a second row instead of overlapping when sidebars narrow.
+- **Cohesive iOS Liquid Glass Bubbles**: Upgraded message bubbles, floating composer bubbles (`.ag-composer-box`, `.input-box-container`), circular glossy Send/Stop buttons, drawers, plan cards, and permission cards with matching frosted blur, specular top-rim refraction, and rounded bubble tails across both extensions.
+- **Agent Studio Upgrades (`AiChatPanel.tsx`, `AntigravityStudioView.tsx`)**: Added an **End-of-Run Summary** dropdown (modified files with `+added/-removed` diff stats + 1-click Rollback, inspected files, commands, tool calls) and `Ctrl+V` clipboard image paste in **AI Assistant**; added Markdown conversation export (`.md`), live **Problems** (`DiagnosticsService`) attachment pill, and message Copy/stop-reason footers in **Antigravity ACP Studio**.
+- **Verified**: `npx tsc --noEmit --noUnusedLocals` (`0` errors), `npm test`, and `npm run build` clean.
+
 ## [6.3.2] - 2026-11-30
 
 ### ✨ Hotfix Release: Antigravity ACP Markdown Renderer, Liquid Glass Chat Polish, Operation Modes & End-of-Run Telemetry Summary

@@ -564,7 +564,7 @@ class MockLabService {
     const har = {
       log: {
         version: '1.2',
-        creator: { name: 'IndoctrinatedEdit MockLab', version: '6.3.2' },
+        creator: { name: 'IndoctrinatedEdit MockLab', version: '6.3.3' },
         entries: this.trafficLogs.map((log) => ({
           startedDateTime: new Date().toISOString(),
           time: log.durationMs,

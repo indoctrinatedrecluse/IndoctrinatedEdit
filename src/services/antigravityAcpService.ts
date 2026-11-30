@@ -14,12 +14,78 @@ import {
   AcpMcpServerSpec,
   AcpStatusInfo,
   AcpStreamEvent,
+  AcpWorkspaceThread,
+  AcpWorkspaceThreadSummary,
 } from '@sdk/types'
 import { McpService } from './mcpService'
 
 const STORAGE_KEY_PROFILE = 'indoctrinated_antigravity_acp_profile'
 const STORAGE_KEY_APPROVAL_MODE = 'indoctrinated_antigravity_acp_approval_mode'
+const STORAGE_KEY_CARRY_OVER = 'indoctrinated_antigravity_acp_carry_over'
+const STORAGE_KEY_BROWSER_HISTORY_PREFIX = 'indoctrinated_antigravity_ws_history_'
 const ANTIGRAVITY_INSTALL_URL = 'https://antigravity.google/docs/cli/reference'
+
+function browserWorkspaceKey(workspaceRoot?: string): string {
+  const clean = (workspaceRoot || '').trim().replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase()
+  if (!clean || clean === 'default') return '__global__'
+  let hash = 2166136261
+  for (let i = 0; i < clean.length; i++) {
+    hash ^= clean.charCodeAt(i)
+    hash = Math.imul(hash, 16777619)
+  }
+  return `ws_${(hash >>> 0).toString(16)}`
+}
+
+/**
+ * Formats a concise, bounded history digest strictly from the active workspace's
+ * saved conversations so a fresh ACP session inherits project context automatically.
+ */
+export function buildWorkspaceHistoryContextPreamble(
+  activeThread: AcpWorkspaceThread | null,
+  recentArchivedThreads: AcpWorkspaceThread[],
+  maxChars = 3200
+): string {
+  const sections: string[] = []
+
+  const formatThread = (t: AcpWorkspaceThread, label: string): string => {
+    const msgs = Array.isArray(t.messages) ? t.messages : []
+    if (msgs.length === 0) return ''
+    const recentMsgs = msgs.slice(-6)
+    const filesEdited = new Set<string>()
+    const filesRead = new Set<string>()
+    const commands = new Set<string>()
+    for (const m of msgs) {
+      for (const fw of m.activity?.filesWritten || []) filesEdited.add(fw.path.split(/[/\\]/).pop() || fw.path)
+      for (const fr of m.activity?.filesRead || []) filesRead.add(fr.path.split(/[/\\]/).pop() || fr.path)
+      for (const cmd of m.activity?.commandsRun || []) commands.add(cmd.command)
+    }
+    const lines: string[] = [`- ${label}: "${t.title}" (${msgs.length} msgs)`]
+    if (filesEdited.size > 0) lines.push(`  Edited files: ${[...filesEdited].slice(0, 8).join(', ')}`)
+    if (filesRead.size > 0) lines.push(`  Read files: ${[...filesRead].slice(0, 8).join(', ')}`)
+    if (commands.size > 0) lines.push(`  Commands: ${[...commands].slice(0, 5).join('; ')}`)
+    for (const m of recentMsgs) {
+      const snippet = (m.content || '').trim().replace(/\s+/g, ' ').slice(0, 220)
+      if (snippet) {
+        lines.push(`  ${m.role === 'user' ? 'User' : 'Assistant'}: ${snippet}`)
+      }
+    }
+    return lines.join('\n')
+  }
+
+  if (activeThread && activeThread.messages?.length > 0) {
+    const formatted = formatThread(activeThread, 'Current Thread')
+    if (formatted) sections.push(formatted)
+  }
+
+  for (const archived of recentArchivedThreads.slice(0, 3)) {
+    const formatted = formatThread(archived, 'Archived Thread')
+    if (formatted) sections.push(formatted)
+  }
+
+  if (sections.length === 0) return ''
+  const combined = `[Workspace Conversation History Context]\n${sections.join('\n')}`
+  return combined.length > maxChars ? `${combined.slice(0, maxChars)}\n…(history truncated)` : combined
+}
 
 export const DEFAULT_ACP_PROFILES: AcpAgentProfile[] = [
   {
@@ -340,6 +406,16 @@ class AntigravityAcpService {
     return await window.electronAPI!.antigravity.newSession(cwd, this.collectAcpMcpServers())
   }
 
+  public async loadSession(
+    sessionId: string,
+    cwd?: string
+  ): Promise<{ loaded: boolean; sessionId: string }> {
+    if (!this.isElectronAvailable()) {
+      throw new Error('ACP sessions require the Electron desktop app.')
+    }
+    return await window.electronAPI!.antigravity.loadSession(sessionId, cwd, this.collectAcpMcpServers())
+  }
+
   public async sendPrompt(text: string): Promise<{ stopReason?: string }> {
     if (!this.isElectronAvailable()) {
       throw new Error('ACP prompt streaming requires the Electron desktop app.')
@@ -406,6 +482,169 @@ class AntigravityAcpService {
     } else if (typeof window !== 'undefined') {
       window.open(url, '_blank', 'noopener,noreferrer')
     }
+  }
+
+  public getCarryOverContextEnabled(): boolean {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const raw = localStorage.getItem(STORAGE_KEY_CARRY_OVER)
+        return raw === null ? true : raw === 'true'
+      }
+    } catch {
+      // ignore
+    }
+    return true
+  }
+
+  public setCarryOverContextEnabled(enabled: boolean): void {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(STORAGE_KEY_CARRY_OVER, String(enabled))
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private readBrowserHistory(workspaceRoot?: string): {
+    workspaceHash: string
+    workspacePath: string
+    activeThreadId?: string
+    threads: AcpWorkspaceThread[]
+  } {
+    const hash = browserWorkspaceKey(workspaceRoot)
+    const fallback = {
+      workspaceHash: hash,
+      workspacePath: (workspaceRoot || '').trim(),
+      activeThreadId: undefined as string | undefined,
+      threads: [] as AcpWorkspaceThread[],
+    }
+    try {
+      if (typeof localStorage === 'undefined') return fallback
+      const raw = localStorage.getItem(`${STORAGE_KEY_BROWSER_HISTORY_PREFIX}${hash}`)
+      if (!raw) return fallback
+      const parsed = JSON.parse(raw)
+      if (parsed && Array.isArray(parsed.threads)) {
+        return {
+          workspaceHash: hash,
+          workspacePath: parsed.workspacePath || fallback.workspacePath,
+          activeThreadId: parsed.activeThreadId,
+          threads: parsed.threads,
+        }
+      }
+    } catch {
+      // ignore corrupt storage
+    }
+    return fallback
+  }
+
+  private writeBrowserHistory(
+    workspaceRoot: string | undefined,
+    data: { workspaceHash: string; workspacePath: string; activeThreadId?: string; threads: AcpWorkspaceThread[] }
+  ): void {
+    try {
+      if (typeof localStorage === 'undefined') return
+      const hash = browserWorkspaceKey(workspaceRoot)
+      localStorage.setItem(`${STORAGE_KEY_BROWSER_HISTORY_PREFIX}${hash}`, JSON.stringify(data))
+    } catch {
+      // ignore storage quota
+    }
+  }
+
+  public async listHistory(workspaceRoot?: string): Promise<{
+    workspaceHash: string
+    workspacePath: string
+    activeThreadId?: string
+    threads: AcpWorkspaceThreadSummary[]
+  }> {
+    if (this.isElectronAvailable() && window.electronAPI?.antigravity?.historyList) {
+      return await window.electronAPI.antigravity.historyList(workspaceRoot)
+    }
+    const store = this.readBrowserHistory(workspaceRoot)
+    return {
+      workspaceHash: store.workspaceHash,
+      workspacePath: store.workspacePath,
+      activeThreadId: store.activeThreadId,
+      threads: [...store.threads].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)),
+    }
+  }
+
+  public async getHistoryThread(workspaceRoot: string | undefined, threadId: string): Promise<AcpWorkspaceThread | null> {
+    if (this.isElectronAvailable() && window.electronAPI?.antigravity?.historyGetThread) {
+      return await window.electronAPI.antigravity.historyGetThread(workspaceRoot, threadId)
+    }
+    const store = this.readBrowserHistory(workspaceRoot)
+    return store.threads.find((t) => t.id === threadId) || null
+  }
+
+  public async saveHistoryThread(
+    workspaceRoot: string | undefined,
+    thread: AcpWorkspaceThread
+  ): Promise<AcpWorkspaceThreadSummary[]> {
+    if (this.isElectronAvailable() && window.electronAPI?.antigravity?.historySaveThread) {
+      return await window.electronAPI.antigravity.historySaveThread(workspaceRoot, thread)
+    }
+    const store = this.readBrowserHistory(workspaceRoot)
+    const threads = store.threads.map((t) =>
+      !thread.archived && t.id !== thread.id ? { ...t, archived: true } : t
+    )
+    const idx = threads.findIndex((t) => t.id === thread.id)
+    if (idx >= 0) {
+      threads[idx] = thread
+    } else {
+      threads.unshift(thread)
+    }
+    const sorted = [...threads].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    this.writeBrowserHistory(workspaceRoot, {
+      ...store,
+      activeThreadId: !thread.archived ? thread.id : store.activeThreadId,
+      threads: sorted,
+    })
+    return sorted
+  }
+
+  public async archiveActiveAndNewHistory(
+    workspaceRoot: string | undefined,
+    activeThreadId?: string
+  ): Promise<{ activeThreadId: string; threads: AcpWorkspaceThreadSummary[] }> {
+    if (this.isElectronAvailable() && window.electronAPI?.antigravity?.historyArchiveAndNew) {
+      return await window.electronAPI.antigravity.historyArchiveAndNew(workspaceRoot, activeThreadId)
+    }
+    const store = this.readBrowserHistory(workspaceRoot)
+    const nextThreads = store.threads
+      .filter((t) => !((!t.archived || t.id === activeThreadId) && (t.messages?.length || t.messageCount || 0) === 0))
+      .map((t) => (!t.archived || t.id === activeThreadId ? { ...t, archived: true } : t))
+    const nextActiveId = `acp-thread-${Date.now()}`
+    this.writeBrowserHistory(workspaceRoot, { ...store, activeThreadId: nextActiveId, threads: nextThreads })
+    return { activeThreadId: nextActiveId, threads: nextThreads }
+  }
+
+  public async deleteHistoryThread(
+    workspaceRoot: string | undefined,
+    threadId: string
+  ): Promise<AcpWorkspaceThreadSummary[]> {
+    if (this.isElectronAvailable() && window.electronAPI?.antigravity?.historyDeleteThread) {
+      return await window.electronAPI.antigravity.historyDeleteThread(workspaceRoot, threadId)
+    }
+    const store = this.readBrowserHistory(workspaceRoot)
+    const nextThreads = store.threads.filter((t) => t.id !== threadId)
+    const activeThreadId =
+      store.activeThreadId === threadId ? nextThreads.find((t) => !t.archived)?.id : store.activeThreadId
+    this.writeBrowserHistory(workspaceRoot, { ...store, activeThreadId, threads: nextThreads })
+    return nextThreads
+  }
+
+  public async clearArchivedHistory(
+    workspaceRoot: string | undefined
+  ): Promise<{ removedCount: number; threads: AcpWorkspaceThreadSummary[] }> {
+    if (this.isElectronAvailable() && window.electronAPI?.antigravity?.historyClearArchived) {
+      return await window.electronAPI.antigravity.historyClearArchived(workspaceRoot)
+    }
+    const store = this.readBrowserHistory(workspaceRoot)
+    const kept = store.threads.filter((t) => !t.archived)
+    const removedCount = store.threads.length - kept.length
+    this.writeBrowserHistory(workspaceRoot, { ...store, threads: kept })
+    return { removedCount, threads: kept }
   }
 }
 

@@ -4,6 +4,8 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   AntigravityAcpClient,
+  AcpWorkspaceHistoryManager,
+  resolveWorkspaceHistoryIdentity,
   detectAcpBinary,
   validateAcpCommand,
   classifyAcpActionCategory,
@@ -12,7 +14,11 @@ import {
   extractAuthUrl,
 } from '../electron/antigravity-acp-service'
 import { splitMarkdownSegments, renderMarkdownBlock } from '../src/utils/markdownRenderer'
-import { antigravityAcpService, DEFAULT_ACP_PROFILES } from '../src/services/antigravityAcpService'
+import {
+  antigravityAcpService,
+  buildWorkspaceHistoryContextPreamble,
+  DEFAULT_ACP_PROFILES,
+} from '../src/services/antigravityAcpService'
 import { extensionRegistry } from '../src/extensions/extensionRegistry'
 import { AcpStreamEvent } from '../packages/sdk/types'
 
@@ -698,5 +704,140 @@ rl.on('line', async (line) => {
     expect(html).toContain('md-task-list')
     expect(html).toContain('<table class="md-table">')
     expect(html).toContain('<td>Client runtime</td>')
+  })
+
+  it('should isolate Antigravity workspace history on disk, reload on reopen, auto-archive on new chat, and clear archived only', () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'indoctrinated-acp-hist-'))
+    const wsA = path.join(tmpBase, 'workspace-alpha')
+    const wsB = path.join(tmpBase, 'workspace-beta')
+    fs.mkdirSync(wsA, { recursive: true })
+    fs.mkdirSync(wsB, { recursive: true })
+
+    try {
+      // Same workspace with trailing separator resolves identical identity hash
+      const idA1 = resolveWorkspaceHistoryIdentity(wsA)
+      const idA2 = resolveWorkspaceHistoryIdentity(`${wsA}${path.sep}`)
+      const idB = resolveWorkspaceHistoryIdentity(wsB)
+      expect(idA1.hash).toBe(idA2.hash)
+      expect(idA1.hash).not.toBe(idB.hash)
+
+      const manager1 = new AcpWorkspaceHistoryManager(path.join(tmpBase, 'store'))
+      manager1.saveThread(wsA, {
+        id: 'thread-a-1',
+        workspacePath: wsA,
+        title: 'Refactor auth service',
+        createdAt: 1000,
+        updatedAt: 2000,
+        archived: false,
+        messageCount: 2,
+        filesWrittenCount: 1,
+        filesReadCount: 1,
+        commandsCount: 1,
+        preview: 'Updated token refresh.',
+        messages: [
+          { id: 'u1', role: 'user', content: 'Refactor auth service', timestamp: 1000 },
+          {
+            id: 'a1',
+            role: 'assistant',
+            content: 'Updated token refresh cleanly.',
+            timestamp: 2000,
+            activity: {
+              filesRead: [{ path: path.join(wsA, 'src/auth.ts'), kind: 'read', count: 1, timestamp: 1500 }],
+              filesWritten: [{ path: path.join(wsA, 'src/auth.ts'), kind: 'write', count: 1, addedLines: 5, removedLines: 2, timestamp: 1800 }],
+              commandsRun: [{ id: 'c1', command: 'npm test', exitCode: 0 }],
+              autoApprovedCount: 1,
+              startedAt: 1000,
+              completedAt: 2000,
+            },
+          },
+        ],
+      })
+
+      manager1.saveThread(wsB, {
+        id: 'thread-b-1',
+        workspacePath: wsB,
+        title: 'Build Rust parser',
+        createdAt: 1500,
+        updatedAt: 2500,
+        archived: false,
+        messageCount: 1,
+        filesWrittenCount: 0,
+        filesReadCount: 0,
+        commandsCount: 0,
+        preview: 'cargo check',
+        messages: [{ id: 'ub1', role: 'user', content: 'Build Rust parser', timestamp: 1500 }],
+      })
+
+      // Strict workspace isolation: wsB must never see wsA conversations or load wsA threads
+      expect(manager1.list(wsB).threads.map((t) => t.id)).toEqual(['thread-b-1'])
+      expect(manager1.getThread(wsB, 'thread-a-1')).toBeNull()
+
+      // Reopen IDE with fresh manager instance -> wsA history & latest thread reload intact
+      const managerReopened = new AcpWorkspaceHistoryManager(path.join(tmpBase, 'store'))
+      const listA = managerReopened.list(wsA)
+      expect(listA.threads).toHaveLength(1)
+      expect(listA.activeThreadId).toBe('thread-a-1')
+      const reloadedA = managerReopened.getThread(wsA, 'thread-a-1')
+      expect(reloadedA?.messages).toHaveLength(2)
+      expect(reloadedA?.messages[1].activity?.filesWritten[0].addedLines).toBe(5)
+
+      // Starting a new chat automatically archives older non-empty chat in wsA
+      const next = managerReopened.archiveActiveAndNew(wsA, 'thread-a-1')
+      expect(next.activeThreadId).not.toBe('thread-a-1')
+      expect(next.threads.find((t) => t.id === 'thread-a-1')?.archived).toBe(true)
+
+      // Add a new active chat in wsA, then clear archived conversations -> active chat preserved!
+      managerReopened.saveThread(wsA, {
+        id: next.activeThreadId,
+        workspacePath: wsA,
+        title: 'Add unit tests',
+        createdAt: 3000,
+        updatedAt: 4000,
+        archived: false,
+        messageCount: 1,
+        filesWrittenCount: 0,
+        filesReadCount: 0,
+        commandsCount: 0,
+        preview: 'Add unit tests',
+        messages: [{ id: 'u2', role: 'user', content: 'Add unit tests', timestamp: 3000 }],
+      })
+
+      const preamble = buildWorkspaceHistoryContextPreamble(
+        managerReopened.getThread(wsA, next.activeThreadId),
+        [managerReopened.getThread(wsA, 'thread-a-1')!]
+      )
+      expect(preamble).toContain('[Workspace Conversation History Context]')
+      expect(preamble).toContain('Refactor auth service')
+      expect(preamble).toContain('Edited files: auth.ts')
+
+      const cleared = managerReopened.clearArchived(wsA)
+      expect(cleared.removedCount).toBe(1)
+      expect(cleared.threads.map((t) => t.id)).toEqual([next.activeThreadId])
+      expect(managerReopened.getThread(wsA, 'thread-a-1')).toBeNull()
+      // Unrelated wsB remains completely untouched
+      expect(managerReopened.list(wsB).threads).toHaveLength(1)
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true })
+    }
+  })
+
+  it('should wrap header & controls bars downward without overlap in AI Chat & Antigravity CSS', () => {
+    const aiCss = fs.readFileSync(
+      path.join(process.cwd(), 'src/components/AiChat/AiChatPanel.css'),
+      'utf8'
+    )
+    const agCss = fs.readFileSync(
+      path.join(process.cwd(), 'src/components/Antigravity/AntigravityStudioView.css'),
+      'utf8'
+    )
+    expect(aiCss).toMatch(/\.ai-panel-header\s*\{[\s\S]*flex-wrap:\s*wrap;/)
+    expect(aiCss).toMatch(/\.ai-header-left\s*\{[\s\S]*flex-wrap:\s*wrap;/)
+    expect(aiCss).toMatch(/\.ai-mode-toggle-bar\s*\{[\s\S]*flex-wrap:\s*wrap;/)
+    expect(aiCss).toMatch(/\.input-box-container\s*\{[\s\S]*border-radius:\s*20px;/)
+    expect(aiCss).toMatch(/\.ai-chat-panel\s+\.user-bubble\s*\{[\s\S]*border-radius:\s*18px\s+18px\s+5px\s+18px;/)
+    expect(agCss).toMatch(/\.ag-header\s*\{[\s\S]*flex-wrap:\s*wrap;/)
+    expect(agCss).toMatch(/\.ag-controls-bar\s*\{[\s\S]*flex-wrap:\s*wrap;/)
+    expect(agCss).toMatch(/\.ag-composer-box\s*\{[\s\S]*border-radius:\s*22px;/)
+    expect(agCss).toMatch(/\.ag-msg-bubble\.user\s*\{[\s\S]*border-radius:\s*18px\s+18px\s+5px\s+18px;/)
   })
 })
